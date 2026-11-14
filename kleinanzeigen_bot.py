@@ -86,7 +86,8 @@ DEFAULT_CONFIG: dict = {
     "monitor_every_check": False,    # True — сообщение о КАЖДОЙ проверке (с заметкой), даже без новых
     "monitor_minutes_min": 10,
     "monitor_minutes_max": 30,
-    "report_hours": 5,               # таблица всех объявлений с просмотрами — сама раз в N часов (0 = выкл)
+    "stats_minutes": 60,             # как часто молча собирать просмотры объявлений
+    "report_hours": 3,               # раз в N часов спрашивать «прислать таблицу?» (0 = не спрашивать)
     # --- Прочее ---
     "tesseract_cmd": "",             # пусто = автоопределение
     "data_dir": "data",
@@ -307,6 +308,17 @@ def extract_listings(soup: BeautifulSoup) -> dict[str, dict]:
         if not ad["title"]:
             ad["title"] = _clean_text(a.get_text(" ", strip=True))
     return ads
+
+
+def price_value(text: Optional[str]) -> Optional[float]:
+    """«1.250 € VB» → 1250, «10,50 €» → 10.5, «Zu verschenken» → 0, пусто → None (для сортировки по цене)."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    m = re.search(r"(\d[\d.]*)(?:,(\d{1,2}))?", t)
+    if not m:
+        return 0.0 if re.search(r"verschenk", t, re.I) else None
+    return float(m.group(1).replace(".", "") + ("." + m.group(2) if m.group(2) else ""))
 
 
 def posted_ts(text: Optional[str], now: Optional[float] = None) -> tuple[Optional[float], bool]:
@@ -1023,6 +1035,35 @@ def _norm_title(title: Optional[str]) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", title or "")).strip().casefold()
 
 
+LINK_RE = re.compile("\x02([^\x03\x04]*)\x03([^\x02\x04]*)\x04")
+
+
+def link(text, url: Optional[str]) -> str:
+    """Кликабельный текст вместо голой ссылки. В тексте — метка; в HTML её превращает to_html()
+    при отправке в Telegram, поэтому остальной текст сообщений экранировать вручную не нужно."""
+    text = re.sub("[\x02-\x04]", "", str(text or ""))
+    return f"\x02{url}\x03{text}\x04" if url else text
+
+
+def plink(uid, text=None) -> str:
+    """Имя со ссылкой на профиль."""
+    return link(text or f"ID {uid}", PROFILE_URL.format(uid=uid))
+
+
+def to_html(text: str) -> str:
+    out, pos = [], 0
+    for m in LINK_RE.finditer(text):
+        out.append(html_lib.escape(text[pos:m.start()], quote=False))
+        out.append(f'<a href="{html_lib.escape(m.group(1))}">{html_lib.escape(m.group(2), quote=False)}</a>')
+        pos = m.end()
+    out.append(html_lib.escape(text[pos:], quote=False))
+    return "".join(out)
+
+
+def to_plain(text: str) -> str:
+    return LINK_RE.sub(lambda m: m.group(2), text)
+
+
 def note_suffix(note: Optional[str]) -> str:
     return f"\n📝 {note}" if note else ""
 
@@ -1405,20 +1446,43 @@ class TelegramAPI:
             total += len(row)
         return out
 
+    @staticmethod
+    def _split(text: str, size: int = 3900) -> list[str]:
+        """Режем длинное по строкам, чтобы не разорвать ссылку посередине."""
+        parts, cur = [], None
+        for line in text.split("\n"):
+            while len(line) > size:
+                if cur is not None:
+                    parts.append(cur)
+                    cur = None
+                parts.append(line[:size])
+                line = line[size:]
+            if cur is not None and len(cur) + 1 + len(line) > size:
+                parts.append(cur)
+                cur = None
+            cur = line if cur is None else f"{cur}\n{line}"
+        parts.append(cur or "")
+        return parts
+
     def send(self, chat_id: str, text: str, buttons: Optional[list] = None,
              keyboard: Optional[dict] = None) -> Optional[int]:
-        """Отправляет сообщение (длинное — частями). buttons — inline-кнопки под последней частью,
-        keyboard — нижнее меню. Возвращает message_id последней части."""
-        chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [""]
+        """Отправляет сообщение (длинное — частями). Имена-ссылки становятся кликабельными.
+        buttons — inline-кнопки под последней частью, keyboard — нижнее меню. Возвращает message_id."""
+        chunks = self._split(text) or [""]
         msg_id = None
         for n, chunk in enumerate(chunks):
-            params = {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": True}
+            params = {"chat_id": chat_id, "text": to_html(chunk), "parse_mode": "HTML",
+                      "disable_web_page_preview": True}
             if n == len(chunks) - 1:
                 if buttons:
                     params["reply_markup"] = {"inline_keyboard": self._fit(buttons)}
                 elif keyboard:
                     params["reply_markup"] = keyboard
             res = self.call("sendMessage", **params)
+            if res is None:                                   # не прошла разметка — простым текстом
+                params.pop("parse_mode")
+                params["text"] = to_plain(chunk)
+                res = self.call("sendMessage", **params)
             if res is None and "reply_markup" in params:      # отклонили из-за кнопок — шлём хотя бы текст
                 params.pop("reply_markup")
                 res = self.call("sendMessage", **params)
@@ -1432,7 +1496,7 @@ class TelegramAPI:
         for attempt in range(3):
             try:
                 r = self.http.post(self.base + "sendDocument", timeout=60,
-                                   data={"chat_id": chat_id, "caption": caption[:1000]},
+                                   data={"chat_id": chat_id, "caption": to_plain(caption)[:1000]},
                                    files={"document": (filename, data, mime)})
                 res = r.json()
                 if res.get("ok"):
@@ -1450,8 +1514,13 @@ class TelegramAPI:
         return None
 
     def edit(self, chat_id: str, message_id: int, text: str, buttons: Optional[list] = None) -> None:
-        self.call("editMessageText", chat_id=chat_id, message_id=message_id, text=text[:4000],
-                  disable_web_page_preview=True, reply_markup={"inline_keyboard": self._fit(buttons) or []})
+        text = text[:3900]
+        params = dict(chat_id=chat_id, message_id=message_id, text=to_html(text), parse_mode="HTML",
+                      disable_web_page_preview=True, reply_markup={"inline_keyboard": self._fit(buttons) or []})
+        if self.call("editMessageText", **params) is None:
+            params.pop("parse_mode")
+            params["text"] = to_plain(text)
+            self.call("editMessageText", **params)
 
     def delete(self, chat_id: str, message_id: int) -> None:
         self.call("deleteMessage", chat_id=chat_id, message_id=message_id)
@@ -1636,7 +1705,7 @@ class Bot:
     # сообщения
     # ------------------------------------------------------------------
     def broadcast(self, text: str, buttons: Optional[list] = None) -> None:
-        log.info("→ TG: %s", text.replace("\n", " | ")[:200])
+        log.info("→ TG: %s", to_plain(text).replace("\n", " | ")[:200])
         for chat_id in self.cfg["allowed_chat_ids"]:
             self.tg.send(chat_id, text, buttons)
 
@@ -1688,7 +1757,7 @@ class Bot:
                 continue
             when = time.strftime("%d.%m.%Y %H:%M", time.localtime(rec.get("at", 0)))
             found = rec.get("found") or []
-            result = ("найден: " + ", ".join(PROFILE_URL.format(uid=u) for u in found[:3])) if found else \
+            result = ("найден: " + ", ".join(plink(u) for u in found[:3])) if found else \
                 SEARCH_RESULT_RU.get(rec.get("status", ""), "ничего не найдено")
             out.append(f"🕘 {rec.get('name')} / {rec.get('aktiv_seit')} уже искали {when} — {result}"
                        + (f" — 📝 {rec['note']}" if rec.get("note") else ""))
@@ -1700,8 +1769,7 @@ class Bot:
                 continue
             since = self.watch_added_str(w)
             out.append(f"👁 уже в мониторинге{(' с ' + since) if since else ''}: {self.watch_label(key, w)}"
-                       + ("" if d else " (дата регистрации у него не записана — сверь по ссылке)")
-                       + f"\n   {PROFILE_URL.format(uid=key)}")
+                       + ("" if d else " (дата регистрации у него не записана — сверь по профилю)"))
         return out
 
     @staticmethod
@@ -1773,7 +1841,7 @@ class Bot:
             self.notes_by_uid[m.user_id] = run.target.note
         self.targets_by_uid[m.user_id] = run.target
         self.broadcast(f"{head} (поиск #{run.num}){note_suffix(run.target.note)}\n"
-                       f"{m.name} (ID {m.user_id})\n{m.url}{notes}{prog}",
+                       f"{link(m.name, m.url)} (ID {m.user_id}){notes}{prog}",
                        [[btn(f"✅ Это он — остановить поиск #{run.num}", f"j:ok:{run.num}:{m.user_id}")],
                         [btn("👁 Следить за объявлениями", f"w:add:{m.user_id}")]])
 
@@ -1861,7 +1929,7 @@ class Bot:
             items = [m for m in matches if m["level"] == level]
             if items:
                 lines.append(f"\n{title}:")
-                lines += [f"• {m['name']} — {PROFILE_URL.format(uid=m['user_id'])}"
+                lines += [f"• {plink(m['user_id'], m['name'])}"
                           + (f" ({'; '.join(m['notes'])})" if m["notes"] else "") for m in items]
         if not matches:
             lines.append("\n❌ Совпадений не найдено.")
@@ -2106,7 +2174,7 @@ class Bot:
             lines.append("\n" + self._run_line(run))
             for m in run.job.matches:
                 icon = {"exact": "🎯", "partial": "🤔", "conflict": "↔️"}[m["level"]]
-                lines.append(f"  {icon} {m['name']} — {PROFILE_URL.format(uid=m['user_id'])}")
+                lines.append(f"  {icon} {plink(m['user_id'], m['name'])}")
                 if m["level"] in ("exact", "partial"):
                     rows.append([btn(f"✅ #{run.num}: это {m['name'][:18]} (ID {m['user_id']})",
                                      f"j:ok:{run.num}:{m['user_id']}")])
@@ -2245,7 +2313,7 @@ class Bot:
                 self.state["watch"][key]["aktiv_seit"] = fmt_date(target.aktiv_seit)
             self.save()
         self.monitor_wakeup.set()
-        self.broadcast(f"👁 Слежу за {name or uid}{note_suffix(note)}\n{PROFILE_URL.format(uid=uid)}\n"
+        self.broadcast(f"👁 Слежу за {plink(uid, name)}{note_suffix(note)}\n"
                        f"Проверка каждые {self.cfg['monitor_minutes_min']}–{self.cfg['monitor_minutes_max']} мин."
                        + ("" if note else "\nЧтобы подписать, чей это аккаунт: «👁 Мониторинг» → 📝."))
         return True
@@ -2268,7 +2336,7 @@ class Bot:
     @staticmethod
     def watch_label(key: str, w: dict) -> str:
         """«Arne Schwarzmann (ID 123) — 📝 Петя, Audi A4» — заметка видна в каждом сообщении."""
-        return f"{w.get('name') or 'ID ' + key}" + (f" (ID {key})" if w.get("name") else "") + \
+        return plink(key, w.get("name")) + (f" (ID {key})" if w.get("name") else "") + \
             (f" — 📝 {w['note']}" if w.get("note") else "")
 
     def check_watch(self, key: str) -> list[str]:
@@ -2288,10 +2356,9 @@ class Bot:
                 # ошибка/пустая страница: список «виденных» НЕ трогаем, иначе всё придёт как новое
                 w["fails"] = w.get("fails", 0) + 1
                 if res.status == "missing" and w["fails"] == 3:
-                    out.append(f"⚠️ Профиль {label} не открывается (удалён?): {PROFILE_URL.format(uid=key)}")
+                    out.append(f"⚠️ Профиль {label} не открывается (удалён?)")
                 elif manual:
-                    out.append(f"⚠️ {label}: не удалось открыть профиль ({res.error or res.status}), повторю позже."
-                               f"\n{PROFILE_URL.format(uid=key)}")
+                    out.append(f"⚠️ {label}: не удалось открыть профиль ({res.error or res.status}), повторю позже.")
                 w["next"] = now + 5 * 60
                 return out
             prof = res.profile
@@ -2306,8 +2373,7 @@ class Bot:
             if w["seen"] is None:
                 w["seen"] = sorted(current)
                 titles.update({ad_id: ad.get("title", "") for ad_id, ad in current.items()})
-                out.append(f"📋 {label}: сейчас {len(current)} объявл. — запомнил, буду присылать только новые."
-                           f"\n{PROFILE_URL.format(uid=key)}")
+                out.append(f"📋 {label}: сейчас {len(current)} объявл. — запомнил, буду присылать только новые.")
             else:
                 seen = set(w["seen"])
                 fresh = []
@@ -2326,17 +2392,15 @@ class Bot:
                         "url": ad.get("url", ""), "at": now, "was": old_title})
                     head = f"🆕 Новое объявление у {label}" if not old_title else \
                         f"✏️ Объявление заменено у {label}\nбыло: {old_title}"
-                    out.append(f"{head}\n\n{ad.get('title') or 'без названия'}"
-                               + (f"\n💶 {ad['price']}" if ad.get("price") else "")
-                               + f"\n{ad.get('url', '')}\nПрофиль: {PROFILE_URL.format(uid=key)}")
+                    out.append(f"{head}\n\n{link(ad.get('title') or 'без названия', ad.get('url'))}"
+                               + (f"\n💶 {ad['price']}" if ad.get("price") else ""))
                 w["new_ads"] = w.get("new_ads", [])[-300:]
                 # объединяем, а не заменяем: временно скрытое объявление не придёт повторно
                 w["seen"] = sorted(seen | set(current), key=lambda x: int(x) if x.isdigit() else 0)[-3000:]
                 # названия нужны только для объявлений, которые сейчас на странице (ловим замену названия)
                 w["titles"] = {ad_id: titles.get(ad_id, ad.get("title", "")) for ad_id, ad in current.items()}
                 if (manual or self.cfg.get("monitor_every_check")) and not out:
-                    out.append(f"✅ {label}: новых объявлений нет (на странице {len(current)})."
-                               f"\n{PROFILE_URL.format(uid=key)}")
+                    out.append(f"✅ {label}: новых объявлений нет (на странице {len(current)}).")
             w["last"] = now
             lo, hi = self.cfg["monitor_minutes_min"], self.cfg["monitor_minutes_max"]
             w["next"] = now + random.uniform(lo, hi) * 60
@@ -2385,8 +2449,8 @@ class Bot:
             for i, ad in enumerate(ads, 1):
                 when = time.strftime("%d.%m %H:%M", time.localtime(ad.get("at", 0)))
                 was = f" (вместо «{ad['was']}»)" if ad.get("was") else ""
-                lines.append(f"{i}. {when} — {ad.get('title') or 'без названия'}{was}"
-                             + (f" — {ad['price']}" if ad.get("price") else "") + f"\n   {ad.get('url', '')}")
+                lines.append(f"{i}. {when} — {link(ad.get('title') or 'без названия', ad.get('url'))}{was}"
+                             + (f" — {ad['price']}" if ad.get("price") else ""))
             blocks.append("\n".join(lines))
         return "\n\n".join(blocks) or "В мониторинге никого нет."
 
@@ -2415,7 +2479,7 @@ class Bot:
             when = time.strftime("%d.%m %H:%M", time.localtime(last_ad.get("at", 0)))
             counts = f"🆕 {n_new}" + (f" · ✏️ {n_repl}" if n_repl else "")
             lines.append(f"\n{i}. {self.watch_label(key, w)}\n   {counts} · последнее {when}: "
-                         f"{last_ad.get('title') or 'без названия'}\n   {PROFILE_URL.format(uid=key)}")
+                         f"{link(last_ad.get('title') or 'без названия', last_ad.get('url'))}")
             buttons.append(btn(f"{i}. {(w.get('note') or w.get('name') or key)[:14]}", f"w:card:{key}"))
         lines.append("\nНажми на аккаунт — откроется его карточка (там «📜 Новые» — все его объявления).")
         return "\n".join(lines), chunked(buttons, 3)
@@ -2443,9 +2507,21 @@ class Bot:
     def _ad_time(r: dict) -> float:
         return r.get("posted") or r.get("first") or 0
 
+    @staticmethod
+    def _views_delta(r: dict, last_rep: float) -> Optional[int]:
+        """Прирост просмотров с прошлого присланного отчёта. У снятого объявления база не сдвигается,
+        поэтому остаётся последний прирост, который был до снятия."""
+        v = r.get("views")
+        if v is None:
+            return None
+        base = r.get("views_rep")
+        if base is None and last_rep and r.get("first", 0) > last_rep:
+            base = 0                                  # появилось после прошлого отчёта — весь счётчик прирост
+        return None if base is None else v - base
+
     def export_ads_html(self) -> tuple[str, str]:
-        """Одна таблица — ВСЕ объявления, которые бот видел за всё время, новые сверху: дата публикации,
-        аккаунт, объявление, цена, просмотры и их прирост с прошлого отчёта. Ниже — сводка по аккаунтам."""
+        """Одна таблица — ВСЕ объявления, которые бот видел за всё время: дата публикации, аккаунт, объявление,
+        цена, просмотры и их прирост с прошлого отчёта. Столбцы сортируются нажатием. Ниже — сводка по аккаунтам."""
         esc = html_lib.escape
         now = time.time()
         last_rep = self.state.get("report_last") or 0
@@ -2456,38 +2532,38 @@ class Bot:
                 return "—"
             return time.strftime("%d.%m.%y %H:%M" if has_time else "%d.%m.%y", time.localtime(ts))
 
-        def delta(r: dict) -> str:
-            v = r.get("views")
-            if v is None:
-                return ""
-            base = r.get("views_rep")
-            if base is None:
-                base = 0 if (r.get("first", 0) > last_rep and last_rep) else None   # новое с прошлого отчёта
-            if base is None:
-                return ""
-            d = v - base
-            return f'<b class="up">+{d}</b>' if d > 0 else ("0" if d == 0 else str(d))
-
         def acc(key: str, w: dict) -> str:
             return (f'<a href="{esc(PROFILE_URL.format(uid=key))}">{esc(w.get("name") or "ID " + key)}</a>'
                     + (f'<small>{esc(w["note"])}</small>' if w.get("note") else ""))
 
+        def order(r: dict, ad_id: str) -> int:
+            """Ключ «новые сверху»: день публикации, внутри дня — номер объявления (он растёт со временем).
+            Целое число < 2^53 — точно сравнивается и в Python, и в браузере."""
+            day = time.localtime(self._ad_time(r))
+            num_id = int(ad_id) if ad_id.isdigit() and len(ad_id) <= 10 else 0
+            return date(day.tm_year, day.tm_mon, day.tm_mday).toordinal() * 10 ** 10 + num_id
+
+        def num(x) -> str:
+            return "" if x is None else (f"{x:g}" if isinstance(x, float) else str(x))
+
         items = [(key, w, ad_id, r) for key, w in watch.items() for ad_id, r in (w.get("ads") or {}).items()]
-        items.sort(key=lambda t: (time.strftime("%Y%m%d", time.localtime(self._ad_time(t[3]))),
-                                  int(t[2]) if t[2].isdigit() else 0), reverse=True)
+        items.sort(key=lambda t: order(t[3], t[2]), reverse=True)
         rows = []
         for key, w, ad_id, r in items:
             title = esc(r.get("title") or "без названия")
-            link = f'<a href="{esc(r["url"])}">{title}</a>' if r.get("url") else title
+            ad_link = f'<a href="{esc(r["url"])}">{title}</a>' if r.get("url") else title
             gone = r.get("gone")
             views = r.get("views")
-            rows.append(f'<tr{" class=gone" if gone else ""}>'
+            d = self._views_delta(r, last_rep)
+            d_txt = "" if d is None else (f'<b class="up">+{d}</b>' if d > 0 else str(d))
+            rows.append(f'<tr data-t="{order(r, ad_id)}" data-p="{num(price_value(r.get("price")))}" '
+                        f'data-v="{num(views)}" data-d="{num(d)}"{" class=gone" if gone else ""}>'
                         f'<td class=n>{when(self._ad_time(r), r.get("posted_time", False))}</td>'
                         f'<td>{acc(key, w)}</td>'
-                        f'<td>{link}' + (f'<small>снято {when(gone)}</small>' if gone else "") + '</td>'
+                        f'<td class=t>{ad_link}' + (f'<small>снято {when(gone)}</small>' if gone else "") + '</td>'
                         f'<td class=n>{esc(r.get("price") or "")}</td>'
                         f'<td class=r>{"" if views is None else views}</td>'
-                        f'<td class=r>{delta(r)}</td></tr>')
+                        f'<td class=r>{d_txt}</td></tr>')
 
         accounts = []
         for key, w in watch.items():
@@ -2514,22 +2590,26 @@ class Bot:
 <style>
 :root {{ color-scheme: light dark; --bg:#fff; --fg:#1d1d1f; --mute:#86868b; --line:#ececec; --head:#f6f6f7; --link:#0b5bd3; --up:#1a7f37; }}
 @media (prefers-color-scheme: dark) {{ :root {{ --bg:#141518; --fg:#e6e6e6; --mute:#8b8d93; --line:#26282d; --head:#1c1e22; --link:#79b0ff; --up:#4ac26b; }} }}
-body {{ margin:0; padding:12px 16px; background:var(--bg); color:var(--fg); font:13px/1.35 system-ui, sans-serif; }}
-h1 {{ font-size:16px; margin:0 0 2px; }} h2 {{ font-size:14px; margin:22px 0 6px; }}
-.sum, small, .gone td {{ color:var(--mute); }} small {{ display:block; font-size:11px; }}
-input {{ width:100%; max-width:320px; box-sizing:border-box; margin:8px 0; padding:6px 8px; font:inherit;
+body {{ margin:0; padding:14px 16px; background:var(--bg); color:var(--fg); font:17px/1.4 system-ui, sans-serif; }}
+h1 {{ font-size:21px; margin:0 0 4px; }} h2 {{ font-size:18px; margin:26px 0 8px; }}
+.sum, small, .gone td {{ color:var(--mute); }} .sum {{ font-size:15px; }} small {{ display:block; font-size:13px; }}
+input {{ width:100%; max-width:360px; box-sizing:border-box; margin:10px 0; padding:7px 10px; font:inherit;
         border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }}
-.wrap {{ overflow-x:auto; }} table {{ border-collapse:collapse; width:100%; }}
-th, td {{ border-bottom:1px solid var(--line); padding:5px 6px; text-align:left; vertical-align:top; }}
+.wrap {{ overflow-x:auto; }} table {{ border-collapse:collapse; width:auto; }}
+th, td {{ border-bottom:1px solid var(--line); padding:6px 10px; text-align:left; vertical-align:top; }}
 th {{ background:var(--head); position:sticky; top:0; font-weight:600; white-space:nowrap; }}
-.n {{ white-space:nowrap; }} .r {{ text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }}
+th[data-k] {{ cursor:pointer; user-select:none; }} th[data-k]:hover {{ color:var(--link); }}
+th[data-k]::after {{ content:attr(data-s); margin-left:4px; font-size:12px; }}
+.t {{ max-width:30em; }} .n {{ white-space:nowrap; }}
+.r {{ text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }}
 a {{ color:var(--link); text-decoration:none; }} .gone a {{ color:var(--mute); }} .up {{ color:var(--up); }}
 </style></head><body>
 <h1>Объявления — {when(now, True)}</h1>
-<div class="sum">{esc(summary)} · {esc(since)}</div>
+<div class="sum">{esc(summary)} · {esc(since)} · нажми на заголовок столбца — сортировка</div>
 <input id="q" type="search" placeholder="Фильтр: аккаунт, заметка, товар…">
-<div class="wrap"><table id="ads"><thead><tr><th>Дата</th><th>Аккаунт</th><th>Объявление</th><th>Цена</th>
-<th class=r>👁</th><th class=r>Δ</th></tr></thead><tbody>{''.join(rows) or '<tr><td colspan=6>Пока пусто</td></tr>'}</tbody></table></div>
+<div class="wrap"><table id="ads"><thead><tr><th data-k="t" data-s="▼">Дата</th><th>Аккаунт</th><th>Объявление</th>
+<th data-k="p" data-s="">Цена</th><th class=r data-k="v" data-s="">👁</th><th class=r data-k="d" data-s="">Δ</th></tr></thead>
+<tbody>{''.join(rows) or '<tr><td colspan=6>Пока пусто</td></tr>'}</tbody></table></div>
 <h2>Аккаунты</h2>
 <div class="wrap"><table><thead><tr><th></th><th>Аккаунт</th><th>Рег.</th><th>В мониторинге</th>
 <th class=r>Сейчас/всего</th><th>Последнее</th></tr></thead><tbody>{''.join(acc_rows)}</tbody></table></div>
@@ -2539,12 +2619,29 @@ document.getElementById("q").addEventListener("input", e => {{
   for (const tr of document.querySelectorAll("#ads tbody tr"))
     tr.style.display = tr.textContent.toLowerCase().includes(q) ? "" : "none";
 }});
+const body = document.querySelector("#ads tbody"), heads = document.querySelectorAll("#ads th[data-k]");
+let sortKey = "t", sortDir = -1;               // по умолчанию — новые сверху
+heads.forEach(th => th.addEventListener("click", () => {{
+  const k = th.dataset.k;
+  sortDir = (k === sortKey) ? -sortDir : -1;   // первое нажатие — от большего к меньшему, второе — наоборот
+  sortKey = k;
+  const rows = [...body.rows];
+  rows.sort((a, b) => {{
+    const x = a.dataset[k], y = b.dataset[k];
+    if (x === "" || x === undefined) return (y === "" || y === undefined) ? b.dataset.t - a.dataset.t : 1;
+    if (y === "" || y === undefined) return -1;   // пустые — всегда внизу
+    return (x - y) * sortDir || b.dataset.t - a.dataset.t;
+  }});
+  rows.forEach(r => body.appendChild(r));
+  heads.forEach(h => h.dataset.s = h === th ? (sortDir < 0 ? "▼" : "▲") : "");
+}}));
 </script>
 </body></html>"""
         return doc, summary
 
     def _send_report(self, chat_ids: list[str], auto: bool) -> None:
-        """Собирает просмотры и присылает полную таблицу. Авто-отчёт сдвигает базу для столбца Δ."""
+        """Обновляет просмотры и присылает полную таблицу. auto=True (отчёт по вопросу «прислать?») сдвигает
+        базу для столбца Δ: следующий Δ — прирост с этого отчёта. У снятых объявлений база не сдвигается."""
         busy = getattr(self, "_report_lock", None)
         if busy is None:
             busy = self._report_lock = threading.Lock()
@@ -2557,25 +2654,47 @@ document.getElementById("q").addEventListener("input", e => {{
             with self.lock:
                 doc, summary = self.export_ads_html()
             name = time.strftime("ads_%Y-%m-%d_%H-%M.html")
-            head = "📊 Отчёт по объявлениям (авто)" if auto else "📥 Выгрузка объявлений"
+            head = "📊 Отчёт по объявлениям" if auto else "📥 Выгрузка объявлений"
             for chat_id in chat_ids:
                 if not self.tg.send_document(chat_id, name, doc.encode("utf-8"), caption=f"{head}\n{summary}"):
                     self.tg.send(chat_id, "⚠️ Не получилось отправить файл, присылаю текстом.\n\n"
                                  + self.new_ads_text(list(self.state["watch"])))
             if auto:
                 with self.lock:
-                    now = time.time()
                     for w in self.state["watch"].values():
                         for r in (w.get("ads") or {}).values():
-                            if r.get("views") is not None:
+                            if r.get("views") is not None and not r.get("gone"):
                                 r["views_rep"] = r["views"]
-                    self.state["report_last"] = now
-                    self.state["report_next"] = now + float(self.cfg["report_hours"]) * 3600
+                    self.state["report_last"] = time.time()
                     self.save()
         except Exception:
             log.exception("Ошибка отчёта по объявлениям")
         finally:
             busy.release()
+
+    def stats_due(self) -> bool:
+        """Пора молча собрать просмотры (раз в stats_minutes)."""
+        mins = float(self.cfg.get("stats_minutes") or 0)
+        if mins <= 0 or not self.state["watch"]:
+            return False
+        return time.time() >= (self.state.get("stats_next") or 0)
+
+    def collect_stats(self) -> None:
+        n = self.refresh_views()
+        with self.lock:
+            self.state["stats_last"] = time.time()
+            self.state["stats_next"] = time.time() + float(self.cfg["stats_minutes"]) * 60
+            self.save()
+        log.info("Просмотры обновлены: %d объявл.", n)
+
+    def offer_report(self) -> None:
+        """Раз в report_hours: таблица готова — спрашиваем, присылать ли файл."""
+        with self.lock:
+            _doc, summary = self.export_ads_html()
+            self.state["report_next"] = time.time() + float(self.cfg["report_hours"]) * 3600
+            self.save()
+        self.broadcast(f"📊 Отчёт по объявлениям готов\n{summary}\n\nПрислать файл?",
+                       [[btn("📥 Прислать", "w:repsend"), btn("Не надо", "w:repskip")]])
 
     def send_export(self, chat_id: str) -> None:
         if not self.state["watch"]:
@@ -2590,8 +2709,8 @@ document.getElementById("q").addEventListener("input", e => {{
         if hours <= 0 or not self.state["watch"]:
             return False
         nxt = self.state.get("report_next")
-        if nxt is None:                       # первый раз — через 10 минут, чтобы записать базу просмотров
-            self.state["report_next"] = nxt = time.time() + 600
+        if nxt is None:                       # первый раз — через report_hours после запуска
+            self.state["report_next"] = nxt = time.time() + hours * 3600
         return time.time() >= nxt
 
     def monitor_loop(self) -> None:
@@ -2606,8 +2725,10 @@ document.getElementById("q").addEventListener("input", e => {{
                         new_ad = text.startswith(("🆕", "✏️"))
                         self.broadcast(text, [[btn(f"📜 Все новые у этого аккаунта ({n})", f"w:ads:{key}")]]
                                        if new_ad else None)
+                if self.stats_due():
+                    self.collect_stats()
                 if self.report_due():
-                    self._send_report(list(self.cfg["allowed_chat_ids"]), auto=True)
+                    self.offer_report()
             except Exception:
                 log.exception("Ошибка мониторинга")
             self.monitor_wakeup.wait(15)
@@ -2667,7 +2788,7 @@ document.getElementById("q").addEventListener("input", e => {{
         rows.append([btn(f"⏱ Интервал: {lo}–{hi} мин", "w:int"),
                      btn("🔔 О каждой проверке: " + ("вкл" if every else "выкл"), "w:every")])
         rh = int(self.cfg.get("report_hours") or 0)
-        rows.append([btn("📊 Авто-таблица: " + (f"каждые {rh} ч" if rh else "выкл"), "w:rep")])
+        rows.append([btn("📊 Отчёт: " + (f"спрашивать каждые {rh} ч" if rh else "выкл"), "w:rep")])
         self.show(chat_id, "\n".join(lines), rows, msg_id)
 
     def screen_watch_card(self, chat_id: str, key: str, msg_id: Optional[int] = None, note: str = "") -> None:
@@ -2678,13 +2799,12 @@ document.getElementById("q").addEventListener("input", e => {{
         last = time.strftime("%d.%m %H:%M", time.localtime(item["last"])) if item.get("last") else "ещё не было"
         n_new = len(item.get("new_ads") or [])
         added = self.watch_added_str(item, "%d.%m.%Y %H:%M") or "неизвестно (добавлен до обновления бота)"
-        lines = [f"👤 {item.get('name') or 'ID ' + key} (ID {key})",
+        lines = [f"👤 {plink(key, item.get('name'))} (ID {key})",
                  f"📝 Заметка: {item.get('note') or '—'}",
                  f"📅 Добавлен в мониторинг: {added}",
                  f"Объявлений на странице: {len(item.get('seen') or [])}",
                  f"Новых замечено с начала мониторинга: {n_new}",
-                 f"Последняя проверка: {last}",
-                 PROFILE_URL.format(uid=key)]
+                 f"Последняя проверка: {last}"]
         if note:
             lines.append("\n" + note)
         rows = [[btn("🔍 Проверить сейчас", f"w:chk:{key}"), btn(f"📜 Новые ({n_new})", f"w:ads:{key}")],
@@ -3053,10 +3173,17 @@ document.getElementById("q").addEventListener("input", e => {{
                 return
             if act == "every":
                 self.save_config(monitor_every_check=not self.cfg.get("monitor_every_check"))
-            if act == "rep":                       # 5 → 8 → 12 → 24 → выкл → 3 → 5
-                cycle = [3, 5, 8, 12, 24, 0]
+            if act in ("repsend", "repskip"):
+                if act == "repsend":
+                    self.tg.edit(chat_id, msg_id, "📊 Отчёт по объявлениям — отправляю файл…")
+                    threading.Thread(target=self._send_report, args=([chat_id], True), daemon=True).start()
+                else:
+                    self.tg.edit(chat_id, msg_id, "📊 Отчёт пропущен. Δ копится до следующего присланного отчёта.")
+                return
+            if act == "rep":                       # 3 → 5 → 8 → 12 → 24 → выкл → 1 → 2 → 3
+                cycle = [1, 2, 3, 5, 8, 12, 24, 0]
                 cur = int(self.cfg.get("report_hours") or 0)
-                nxt = cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else 5
+                nxt = cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else 3
                 self.save_config(report_hours=nxt)
                 last = self.state.get("report_last") or time.time()
                 self.state["report_next"] = last + nxt * 3600 if nxt else None

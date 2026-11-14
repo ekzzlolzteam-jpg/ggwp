@@ -241,7 +241,7 @@ class FakeTG:
         self.next_id = 100
 
     def send(self, chat_id, text, buttons=None, keyboard=None):
-        self.sent.append(text)
+        self.sent.append(kb.to_html(text))              # как увидит Telegram: имена — ссылки
         self.buttons = buttons or []
         if keyboard:
             self.keyboards.append(keyboard)
@@ -249,7 +249,7 @@ class FakeTG:
         return self.next_id
 
     def edit(self, chat_id, message_id, text, buttons=None):
-        self.edits.append(text)
+        self.edits.append(kb.to_html(text))
         self.buttons = buttons or []
 
     def delete(self, chat_id, message_id):
@@ -814,7 +814,9 @@ class TestNotes(UIBase):
         first = self.bot.check_watch(key)
         new = self.bot.check_watch(key)
         self.assertIn("📝 Петя, Audi A4", first[0])
-        self.assertIn("🆕 Новое объявление у Willi", new[0])
+        self.assertIn("🆕 Новое объявление у", new[0])
+        self.assertIn(">Willi</a>", kb.to_html(new[0]))
+        self.assertNotIn("\nhttps://", kb.to_html(new[0]), "голых ссылок нет")
         self.assertIn("📝 Петя, Audi A4", new[0])
 
         # «о каждой проверке» — сообщение даже без новых, тоже с заметкой
@@ -1093,13 +1095,72 @@ class TestMonitorAds(unittest.TestCase):
         self.assertEqual(reg["2"]["first"], 100)
 
     def test_report_hours_button(self):
+        self.assertEqual(self.bot.cfg["report_hours"], 3, "по умолчанию — спрашивать раз в 3 часа")
         self.bot.handle_callback("1", "w:rep", 7)
-        self.assertEqual(self.bot.cfg["report_hours"], 8)
-        self.assertIn("Авто-таблица: каждые 8 ч", str(self.tg.buttons))
-        for _ in range(3):
+        self.assertEqual(self.bot.cfg["report_hours"], 5)
+        self.assertIn("Отчёт: спрашивать каждые 5 ч", str(self.tg.buttons))
+        for _ in range(4):
             self.bot.handle_callback("1", "w:rep", 7)
         self.assertEqual(self.bot.cfg["report_hours"], 0)
         self.assertFalse(self.bot.report_due())
+
+    def test_hourly_stats_and_report_on_request(self):
+        self.check({"1": "Altes"})
+        views = {"1": 50}
+        self.bot.fetcher.get_views = lambda ad_id, stop=None: views.get(ad_id)
+        self.assertTrue(self.bot.stats_due(), "первый сбор — сразу")
+        self.bot.collect_stats()                               # молча: ничего не отправлено
+        self.assertEqual(self.bot.state["watch"]["5"]["ads"]["1"]["views"], 50)
+        self.assertFalse(self.bot.stats_due(), "следующий — через час")
+        self.assertIsNone(self.tg.files, "файл сам не присылается")
+        self.bot.state["report_next"] = 0
+        self.assertTrue(self.bot.report_due())
+        self.bot.offer_report()
+        self.assertIn("Прислать файл?", self.tg.sent[-1])
+        self.assertIn("w:repsend", str(self.tg.buttons))
+        self.assertFalse(self.bot.report_due(), "следующий вопрос — через report_hours")
+        self.bot.handle_callback("1", "w:repskip", 7)
+        self.assertIn("пропущен", self.tg.edits[-1])
+        self.assertIsNone(self.tg.files)
+        self.bot.handle_callback("1", "w:repsend", 7)
+        for _ in range(200):
+            if self.tg.files:
+                break
+            time.sleep(0.01)
+        self.assertIn("Отчёт по объявлениям", self.tg.files[-1][2])
+        self.assertEqual(self.bot.state["watch"]["5"]["ads"]["1"]["views_rep"], 50, "база для Δ сдвинулась")
+
+    def test_sorting_data_and_removed_ad_keeps_last_numbers(self):
+        self.check({"1": "Altes", "2": "Lampe"})
+        views = {"1": 50, "2": 10}
+        self.bot.fetcher.get_views = lambda ad_id, stop=None: views.get(ad_id)
+        self.bot._send_report(["1"], auto=True)                # база: 50 и 10
+        views.update({"1": 80, "2": 25})
+        self.bot.collect_stats()                               # через час: 80 (+30) и 25 (+15)
+        self.check({"2": "Lampe"})                             # «Altes» сняли
+        views.pop("1")
+        self.bot._send_report(["1"], auto=True)                # отчёт: у снятого — последние данные
+        html = self.tg.files[-1][1]
+        row = html[html.index('data-t', html.index("<tbody>")):]
+        altes = html[html.rindex("<tr", 0, html.index(">Altes<")):html.index(">Altes<")]
+        self.assertIn('data-v="80" data-d="30"', altes, "последние просмотры и последний прирост")
+        self.assertIn("class=gone", altes)
+        self.assertIn('data-p="50"', row)
+        self.bot._send_report(["1"], auto=True)                # и в следующем отчёте прирост снятого сохраняется
+        html = self.tg.files[-1][1]
+        altes = html[html.rindex("<tr", 0, html.index(">Altes<")):html.index(">Altes<")]
+        self.assertIn('data-d="30"', altes)
+        for k in ("t", "p", "v", "d"):
+            self.assertIn(f'data-k="{k}"', html, "заголовки сортируются нажатием")
+        self.assertIn("font:17px", html, "крупнее текст")
+        self.assertIn("width:auto", html, "столбцы не растягиваются на всю ширину")
+
+    def test_price_value(self):
+        self.assertEqual(kb.price_value("1.250 € VB"), 1250)
+        self.assertEqual(kb.price_value("10,50 €"), 10.5)
+        self.assertEqual(kb.price_value("Zu verschenken"), 0)
+        self.assertIsNone(kb.price_value(""))
+        self.assertIsNone(kb.price_value("VB"))
 
     def test_old_state_without_titles_does_not_spam(self):
         w = self.bot.state["watch"]["5"]
@@ -1193,7 +1254,23 @@ class TestButtonLimit(unittest.TestCase):
             return None if "reply_markup" in params else {"message_id": 1}   # Telegram отклонил кнопки
         api.call = fake_call
         self.assertEqual(api.send("1", "текст", rows), 1, "текст всё равно доставлен")
-        self.assertEqual(calls, [True, False])
+        self.assertEqual(calls, [True, True, False])
+
+    def test_names_are_links_and_text_escaped(self):
+        text = f"🆕 {kb.plink(5, 'Anna & <Co>')} — {kb.link('Lampe', 'https://x/s-anzeige/1?a=1&b=2')}"
+        html = kb.to_html(text)
+        self.assertEqual(html, '🆕 <a href="https://www.kleinanzeigen.de/s-bestandsliste.html?userId=5">'
+                               'Anna &amp; &lt;Co&gt;</a> — <a href="https://x/s-anzeige/1?a=1&amp;b=2">Lampe</a>')
+        self.assertEqual(kb.to_plain(text), "🆕 Anna & <Co> — Lampe")
+        api = kb.TelegramAPI("123:abc")
+        sent = []
+        api.call = lambda method, **params: sent.append(params) or (None if "parse_mode" in params else {"message_id": 3})
+        self.assertEqual(api.send("1", text), 3, "если HTML не прошёл — уходит простым текстом")
+        self.assertEqual(sent[-1]["text"], "🆕 Anna & <Co> — Lampe")
+        parts = kb.TelegramAPI._split("\n".join(kb.plink(i, f"Name {i}") for i in range(400)))
+        self.assertGreater(len(parts), 1)
+        self.assertTrue(all(len(x) <= 3900 and "\x02" not in kb.LINK_RE.sub("", x) for x in parts),
+                        "длинное сообщение режется по строкам, ссылки целые")
 
     def test_41_accounts_like_user(self):
         names = ["R H", "Stefanie Werner", "MNT", "Dirk Butzheinen", "RALF", "A.O", "Lisa Krone", "privater Nutzer",
