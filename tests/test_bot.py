@@ -4,6 +4,7 @@
 """
 import json
 import random
+import re
 import sys
 import time
 import tempfile
@@ -1046,8 +1047,9 @@ class TestMonitorAds(unittest.TestCase):
         views = {"1": 50, "3": 7}
         self.bot.fetcher.get_views = lambda ad_id, stop=None: views.get(ad_id)
         self.bot.screen_monitor("1")
-        self.assertIn("📥 Таблица всех объявлений (3)", str(self.tg.buttons))
-        self.bot._send_report(["1"], auto=True)                # авто-отчёт: база для Δ
+        self.assertIn("📥 Файлом (3)", str(self.tg.buttons))
+        self.assertIn("🔗 Ссылка на таблицу", str(self.tg.buttons))
+        self.bot._send_report(["1"], auto=False)
         name, html, caption = self.tg.files[-1]
         self.assertTrue(name.endswith(".html"))
         self.assertIn("объявлений за всё время: 3", caption)
@@ -1060,15 +1062,7 @@ class TestMonitorAds(unittest.TestCase):
         self.assertLess(html.index("Dyson"), html.index(">Altes<"), "новые сверху (по ID в пределах дня)")
         self.assertIn("<td class=r>50</td>", html)
         self.assertIn("Петя", html)
-        self.assertEqual(self.bot.state["watch"]["5"]["ads"]["1"]["views_rep"], 50)
-        self.assertFalse(self.bot.report_due(), "следующий — через report_hours")
-        views["1"] = 80                                        # через 5 часов
-        self.bot._send_report(["1"], auto=False)               # ручная выгрузка базу не сдвигает
-        html = self.tg.files[-1][1]
-        self.assertIn("<td class=r>80</td><td class=r><b class=\"up\">+30</b>", html)
-        self.bot._send_report(["1"], auto=True)
-        self.bot._send_report(["1"], auto=False)
-        self.assertIn("<td class=r>80</td><td class=r>0</td>", self.tg.files[-1][1])
+        self.assertNotIn("location.reload", html, "файл сам не перезагружается — только живая ссылка")
 
     def test_post_date_from_profile_list(self):
         now = time.mktime((2026, 11, 14, 18, 0, 0, 0, 0, -1))
@@ -1094,66 +1088,71 @@ class TestMonitorAds(unittest.TestCase):
         self.assertEqual(reg["2"]["title"], "Lampe")
         self.assertEqual(reg["2"]["first"], 100)
 
-    def test_report_hours_button(self):
-        self.assertEqual(self.bot.cfg["report_hours"], 3, "по умолчанию — спрашивать раз в 3 часа")
+    def test_delta_window_button(self):
+        self.assertEqual(self.bot.cfg["delta_hours"], 3)
         self.bot.handle_callback("1", "w:rep", 7)
-        self.assertEqual(self.bot.cfg["report_hours"], 5)
-        self.assertIn("Отчёт: спрашивать каждые 5 ч", str(self.tg.buttons))
-        for _ in range(4):
-            self.bot.handle_callback("1", "w:rep", 7)
-        self.assertEqual(self.bot.cfg["report_hours"], 0)
-        self.assertFalse(self.bot.report_due())
+        self.assertEqual(self.bot.cfg["delta_hours"], 6)
+        self.assertIn("Δ просмотров за 6 ч", str(self.tg.buttons))
 
-    def test_hourly_stats_and_report_on_request(self):
+    def test_hourly_stats_are_silent(self):
         self.check({"1": "Altes"})
-        views = {"1": 50}
-        self.bot.fetcher.get_views = lambda ad_id, stop=None: views.get(ad_id)
+        self.bot.fetcher.get_views = lambda ad_id, stop=None: 50
         self.assertTrue(self.bot.stats_due(), "первый сбор — сразу")
-        self.bot.collect_stats()                               # молча: ничего не отправлено
+        n_msgs = len(self.tg.sent)
+        self.bot.collect_stats()
         self.assertEqual(self.bot.state["watch"]["5"]["ads"]["1"]["views"], 50)
+        self.assertEqual(self.bot.state["watch"]["5"]["ads"]["1"]["vh"][-1][1], 50, "замер записан в историю")
         self.assertFalse(self.bot.stats_due(), "следующий — через час")
-        self.assertIsNone(self.tg.files, "файл сам не присылается")
-        self.bot.state["report_next"] = 0
-        self.assertTrue(self.bot.report_due())
-        self.bot.offer_report()
-        self.assertIn("Прислать файл?", self.tg.sent[-1])
-        self.assertIn("w:repsend", str(self.tg.buttons))
-        self.assertFalse(self.bot.report_due(), "следующий вопрос — через report_hours")
-        self.bot.handle_callback("1", "w:repskip", 7)
-        self.assertIn("пропущен", self.tg.edits[-1])
-        self.assertIsNone(self.tg.files)
-        self.bot.handle_callback("1", "w:repsend", 7)
-        for _ in range(200):
-            if self.tg.files:
-                break
-            time.sleep(0.01)
-        self.assertIn("Отчёт по объявлениям", self.tg.files[-1][2])
-        self.assertEqual(self.bot.state["watch"]["5"]["ads"]["1"]["views_rep"], 50, "база для Δ сдвинулась")
+        self.assertEqual(len(self.tg.sent), n_msgs, "молча: ничего не присылает")
+        self.assertIsNone(self.tg.files, "и файлов не присылает")
 
-    def test_sorting_data_and_removed_ad_keeps_last_numbers(self):
+    def test_delta_over_window_and_removed_ad_keeps_last(self):
+        h = 3600
+        r = {"vh": [[0, 50], [h, 60], [2 * h, 70], [3 * h, 80], [4 * h, 95]]}
+        self.assertEqual(self.bot._views_delta(r, 3 * h), 35, "95 сейчас − 60 три часа назад")
+        self.assertEqual(self.bot._views_delta(r, 1 * h), 15)
+        self.assertEqual(self.bot._views_delta({"vh": [[0, 10], [h, 25]]}, 3 * h), 15, "истории меньше окна")
+        self.assertEqual(self.bot._views_delta({"vh": [[4 * h, 40]], "posted": 3.5 * h, "posted_time": True},
+                                               3 * h), 40, "выложено внутри окна — все просмотры новые")
+        self.assertIsNone(self.bot._views_delta({}, 3 * h))
+        # снятое объявление: последние просмотры и последний прирост остаются
         self.check({"1": "Altes", "2": "Lampe"})
-        views = {"1": 50, "2": 10}
-        self.bot.fetcher.get_views = lambda ad_id, stop=None: views.get(ad_id)
-        self.bot._send_report(["1"], auto=True)                # база: 50 и 10
-        views.update({"1": 80, "2": 25})
-        self.bot.collect_stats()                               # через час: 80 (+30) и 25 (+15)
+        ad = self.bot.state["watch"]["5"]["ads"]["1"]
+        ad["vh"] = [[time.time() - 4 * h, 50], [time.time() - h, 80]]
+        ad["views"] = 80
         self.check({"2": "Lampe"})                             # «Altes» сняли
-        views.pop("1")
-        self.bot._send_report(["1"], auto=True)                # отчёт: у снятого — последние данные
-        html = self.tg.files[-1][1]
-        row = html[html.index('data-t', html.index("<tbody>")):]
+        self.bot.fetcher.get_views = lambda ad_id, stop=None: 5 if ad_id == "2" else None
+        self.bot.collect_stats()                               # снятые не опрашиваются
+        html, _ = self.bot.export_ads_html()
         altes = html[html.rindex("<tr", 0, html.index(">Altes<")):html.index(">Altes<")]
         self.assertIn('data-v="80" data-d="30"', altes, "последние просмотры и последний прирост")
         self.assertIn("class=gone", altes)
-        self.assertIn('data-p="50"', row)
-        self.bot._send_report(["1"], auto=True)                # и в следующем отчёте прирост снятого сохраняется
-        html = self.tg.files[-1][1]
-        altes = html[html.rindex("<tr", 0, html.index(">Altes<")):html.index(">Altes<")]
-        self.assertIn('data-d="30"', altes)
         for k in ("t", "p", "v", "d"):
             self.assertIn(f'data-k="{k}"', html, "заголовки сортируются нажатием")
-        self.assertIn("font:17px", html, "крупнее текст")
-        self.assertIn("width:auto", html, "столбцы не растягиваются на всю ширину")
+        self.assertIn("font:17px", html)
+        self.assertIn("width:auto", html)
+
+    def test_live_page_by_permanent_link(self):
+        import urllib.request
+        self.bot.cfg["web_port"] = 0
+        self.assertIn("выключено", self.bot.start_web())
+        self.bot.cfg.update(web_port=18000 + random.randint(0, 999), web_lan=False)
+        self.assertIsNone(self.bot.start_web())
+        try:
+            self.check({"1": "Altes"})
+            self.bot.handle_callback("1", "w:link", 7)
+            text = self.tg.sent[-1]
+            url = re.search(r"http://127\.0\.0\.1:\d+/r/\S+", text).group(0)
+            page = urllib.request.urlopen(url, timeout=5).read().decode("utf-8")
+            self.assertIn(">Altes<", page)
+            self.assertIn("location.reload", page, "живая страница обновляется сама")
+            self.check({"1": "Altes", "2": "Lampe"})           # новое объявление — сразу видно по той же ссылке
+            self.assertIn(">Lampe<", urllib.request.urlopen(url, timeout=5).read().decode("utf-8"))
+            with self.assertRaises(Exception):                 # без ключа — ничего не показывает
+                urllib.request.urlopen(url.rsplit("/", 1)[0] + "/wrongkey", timeout=5)
+        finally:
+            self.bot.web.shutdown()
+            self.bot.web.server_close()
 
     def test_price_value(self):
         self.assertEqual(kb.price_value("1.250 € VB"), 1250)
@@ -1167,6 +1166,61 @@ class TestMonitorAds(unittest.TestCase):
         w["seen"] = ["1001"]                                   # формат прошлой версии: только ID
         self.assertEqual(self.check({"1001": "Dyson V11"}), [])
         self.assertIn("✏️", self.check({"1001": "Nintendo Switch"})[0])
+
+
+class TestAntiHolder(UIBase):
+    def test_mark_on_card_goes_to_monitoring_and_protects(self):
+        d = date(2016, 10, 1)
+        ids = self.site.ids_on(d)
+        self.site.special[ids[50]] = kb.Profile(ids[50], "Willi", d, {})   # единственный точный — сам в мониторинг
+        self.site.error_rate = 0                               # нужный профиль должен открыться наверняка
+        self.text("Willi 01.10.2016")                          # карточка «Понял так»
+        self.assertIn("🛡 AntiHolder: нет", self.tg.sent[-1])
+        self.press("Это AntiHolder?")
+        self.assertIn("🛡 AntiHolder: да", self.tg.edits[-1])
+        self.assertIn("✅ Это AntiHolder", str(self.tg.buttons))
+        self.press("Искать")
+        self.wait_all()
+        key = next(k for k, w in self.bot.state["watch"].items() if w.get("anti"))
+        self.assertTrue(self.bot.state["watch"][key]["anti"], "пометка перешла в мониторинг")
+        self.bot.state["watch"]["777"] = {"name": "Plain", "note": "", "seen": [], "next": 9e12, "fails": 0}
+        # список, карточка, таблица — везде видно
+        self.text(kb.M_MONITOR)
+        self.assertIn("🛡 Willi", self.tg.sent[-1])
+        self.bot.handle_callback(self.CHAT, f"w:card:{key}", 7)
+        self.assertIn("🛡 AntiHolder: да", self.tg.edits[-1])
+        self.assertIn("🛡 AntiHolder", self.bot.export_ads_html()[0])
+        # «Очистить» убирает всех, кроме AntiHolder
+        self.bot.handle_callback(self.CHAT, "w:clearask", 7)
+        self.assertIn("AntiHolder (1) останутся", self.tg.edits[-1])
+        self.press("Да, убрать")
+        self.assertEqual(list(self.bot.state["watch"]), [key])
+        # старая кнопка удаления и /unwatch не трогают AntiHolder
+        self.bot.handle_callback(self.CHAT, f"w:del:{key}", 7)
+        self.text(f"/unwatch {key}")
+        self.assertIn(key, self.bot.state["watch"])
+        # удаление через карточку — только после двух подтверждений
+        self.bot.handle_callback(self.CHAT, f"w:delask:{key}", 7)
+        self.assertIn("защищён от удаления", self.tg.edits[-1])
+        self.press("Удалить AntiHolder")
+        self.assertIn("второе подтверждение", self.tg.edits[-1])
+        self.assertIn(key, self.bot.state["watch"], "после первого — ещё на месте")
+        self.press("Да, удалить навсегда")
+        self.assertNotIn(key, self.bot.state["watch"])
+
+    def test_mark_and_unmark_from_card(self):
+        self.bot.state["watch"]["5"] = {"name": "Willi", "note": "Петя", "seen": [], "next": 9e12, "fails": 0}
+        self.bot.handle_callback(self.CHAT, "w:card:5", 7)
+        self.press("Пометить AntiHolder")
+        self.assertTrue(self.bot.state["watch"]["5"]["anti"])
+        self.assertIn("📝 Заметка: Петя", self.tg.edits[-1])
+        self.press("Снять AntiHolder")
+        self.assertTrue(self.bot.state["watch"]["5"]["anti"], "снятие — только после подтверждения")
+        self.press("Да, снять")
+        self.assertFalse(self.bot.state["watch"]["5"]["anti"])
+        self.bot.handle_callback(self.CHAT, "w:delask:5", 7)
+        self.press("Да, убрать")                               # обычный аккаунт — одно подтверждение
+        self.assertNotIn("5", self.bot.state["watch"])
 
 
 class TestDuplicates(UIBase):
