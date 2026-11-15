@@ -31,6 +31,7 @@ import io
 import json
 import logging
 import os
+import queue
 import random
 import secrets
 import socket
@@ -71,6 +72,8 @@ DEFAULT_CONFIG: dict = {
     "max_retries": 4,                # повторов на один ID при 403/5xx/таймауте
     "block_threshold": 20,           # столько блокировок подряд -> пауза
     "block_pause_minutes": 5,        # первая пауза, дальше удваивается (до x8)
+    "proxy_fail_threshold": 5,       # столько сетевых ошибок подряд — прокси считаем нерабочим
+    "proxy_retry_minutes": 2,        # нерабочий прокси пробуем снова через 2, 4, 8, 16, 32 мин
     # --- Поиск диапазона ---
     "users_per_day": 25000,          # грубая оценка, уточняется по базе якорей
     "locate_max_requests": 600,
@@ -469,6 +472,9 @@ class Lane:
         self.blocked = 0
         self.errors = 0
         self.latency = 1.0          # среднее время ответа, сек
+        self.net_fails = 0          # сетевых ошибок подряд (прокси не отвечает)
+        self.dead = False           # прокси перестал работать — стоит на паузе, иногда пробуем снова
+        self.dead_level = 0
 
     @property
     def label(self) -> str:
@@ -573,7 +579,9 @@ class Fetcher:
         now = time.monotonic()
         out = []
         for lane in self.lanes:
-            st = f"⛔ пауза {int(lane.pause_until - now) // 60 + 1} мин" if lane.pause_until > now else "✅"
+            left = int(lane.pause_until - now) // 60 + 1
+            st = (f"⛔ не отвечает, проверю через {left} мин" if lane.dead else f"⛔ пауза {left} мин") \
+                if lane.pause_until > now else ("⚠️ проверяю" if lane.dead else "✅")
             out.append(f"{lane.label}: {st}, запросов {lane.requests:,}, блок. {lane.blocked}, "
                        f"ошибок {lane.errors}, ответ ~{lane.latency:.1f} с")
         return out
@@ -581,7 +589,35 @@ class Fetcher:
     def _on_success(self, lane: Lane, latency: float) -> None:
         with self._lock:
             lane.streak = 0
+            lane.net_fails = 0
             lane.latency = lane.latency * 0.9 + latency * 0.1
+            revived = lane.dead
+            lane.dead, lane.dead_level = False, 0
+        if revived:
+            log.info("Прокси снова работает: %s", lane.label)
+            self.notify(f"✅ Прокси {lane.label} снова работает — вернул его в работу.")
+
+    def _on_net_error(self, lane: Lane, kind: str) -> None:
+        """Прокси не отвечает (таймаут, отказ соединения…). После нескольких ошибок подряд —
+        пауза только для него, запросы идут через остальные. Из списка НЕ удаляем."""
+        with self._lock:
+            lane.net_fails += 1
+            limit = 1 if lane.dead else max(1, int(self.cfg.get("proxy_fail_threshold") or 5))
+            if lane.net_fails < limit or lane.pause_until > time.monotonic():
+                return
+            minutes = float(self.cfg.get("proxy_retry_minutes") or 2) * (2 ** min(lane.dead_level, 4))
+            lane.pause_until = time.monotonic() + minutes * 60
+            lane.net_fails = 0
+            first = not lane.dead
+            lane.dead = True
+            lane.dead_level += 1
+            alive = [x for x in self.lanes if x is not lane and x.pause_until <= time.monotonic()]
+        log.warning("Прокси не отвечает: %s (%s), пауза %.0f мин", lane.label, kind, minutes)
+        if first:
+            tail = f"Переключаюсь на остальные ({len(alive)})." if alive else \
+                "Других рабочих прокси нет — жду и пробую снова."
+            self.notify(f"⚠️ Прокси {lane.label} перестал работать ({kind}). {tail}\n"
+                        f"Проверю его снова через {minutes:.0f} мин. Из списка не удаляю — удалить можно в «🌐 Прокси».")
 
     def _on_blocked(self, lane: Lane) -> None:
         with self._lock:
@@ -616,7 +652,8 @@ class Fetcher:
             blocked = False
             t0 = time.monotonic()
             try:
-                resp = self._session(lane).get(url, timeout=self.cfg["request_timeout"])
+                t = float(self.cfg["request_timeout"])
+                resp = self._session(lane).get(url, timeout=(min(8.0, t), t))   # не ждём мёртвый прокси долго
                 elapsed = time.monotonic() - t0
                 with self._lock:
                     self.stats["requests"] += 1
@@ -662,6 +699,7 @@ class Fetcher:
                 with self._lock:
                     self._done.append(time.monotonic())
                 last = FetchResult("error", error=type(exc).__name__)
+                self._on_net_error(lane, type(exc).__name__)
             if blocked:
                 self._on_blocked(lane)
             backoff = min(30.0, 1.5 * (2 ** attempt)) * random.uniform(0.7, 1.3)
@@ -682,7 +720,8 @@ class Fetcher:
                 return None
             t0 = time.monotonic()
             try:
-                resp = self._session(lane).get(url, timeout=self.cfg["request_timeout"],
+                t = float(self.cfg["request_timeout"])
+                resp = self._session(lane).get(url, timeout=(min(8.0, t), t),
                                                headers={"Accept": "application/json"})
                 with self._lock:
                     self.stats["requests"] += 1
@@ -696,8 +735,10 @@ class Fetcher:
                     return None
                 if resp.status_code in (403, 429):
                     self._on_blocked(lane)
-            except Exception:   # сеть/прокси/кривой JSON — попробуем ещё раз
+            except ValueError:   # кривой JSON — попробуем ещё раз
                 pass
+            except Exception as exc:   # сеть/прокси — этот прокси на заметку, следующая попытка через другой
+                self._on_net_error(lane, type(exc).__name__)
             time.sleep(min(10.0, 1.5 * (2 ** attempt)))
         return None
 
@@ -1424,6 +1465,12 @@ class TelegramAPI:
                     return data["result"]
                 retry = (data.get("parameters") or {}).get("retry_after")
                 if retry:
+                    # Telegram просит подождать (слишком много сообщений). Ждать долго может только
+                    # поток очереди отправки; кнопки и поиски не должны вставать из-за этого.
+                    patient = threading.current_thread().name == "tg-outbox"
+                    if not patient and retry > 5:
+                        log.warning("Telegram %s: просит подождать %s с — пропускаю, чтобы бот не завис", method, retry)
+                        return None
                     time.sleep(retry + 1)
                     continue
                 desc = str(data.get("description", ""))
@@ -1622,7 +1669,8 @@ def normalize_proxy(text: str) -> Optional[str]:
 
 
 class SearchRun:
-    """Один поиск: живёт только пока идёт (на диск не сохраняется)."""
+    """Один поиск. Пока он идёт или ждёт в корзине, прогресс сохраняется на диск (state.json → searches),
+    поэтому после перезапуска бота поиск продолжается с того же места."""
 
     def __init__(self, num: int, target: Target):
         self.num = num
@@ -1633,6 +1681,9 @@ class SearchRun:
         self.thread: Optional[threading.Thread] = None
         self.phase = "ждёт очереди"
         self.confirmed: Optional[int] = None    # ID, который пользователь подтвердил кнопкой «✅ Это он»
+        self.order = time.time()                # место в корзине: меньше — раньше
+        self.preempt = False                    # уступает место приоритетному поиску (прогресс сохраняется)
+        self.user_stopped = False               # остановлен кнопкой «⏹» / «✅ Это он»
         self.hist: Optional[dict] = None        # запись в state["searched"] (история поисков для дублей)
 
 
@@ -1657,6 +1708,8 @@ class Bot:
         # общий пул потоков для всех поисков: лимит скорости всё равно общий
         self.pool = ThreadPoolExecutor(max_workers=64, thread_name_prefix="fetch")
         self.monitor_wakeup = threading.Event()
+        self.outbox: Optional[queue.Queue] = None   # очередь уведомлений; включается в run()
+        self.restored = self._restore_runs()        # поиски и корзина с прошлого запуска
         self.web: Optional[ThreadingHTTPServer] = None
         self.web_error: Optional[str] = None
 
@@ -1713,9 +1766,26 @@ class Bot:
     # сообщения
     # ------------------------------------------------------------------
     def broadcast(self, text: str, buttons: Optional[list] = None) -> None:
+        """Уведомление во все разрешённые чаты. В работающем боте — через очередь отправки:
+        поиск, мониторинг и прокси никогда не ждут Telegram."""
         log.info("→ TG: %s", to_plain(text).replace("\n", " | ")[:200])
+        if self.outbox is not None:
+            self.outbox.put((text, buttons))
+            return
         for chat_id in self.cfg["allowed_chat_ids"]:
             self.tg.send(chat_id, text, buttons)
+
+    def _outbox_loop(self) -> None:
+        """Отправляет уведомления по очереди, не чаще ~1 в секунду (лимит Telegram), и терпеливо
+        ждёт, если Telegram просит подождать."""
+        while True:
+            text, buttons = self.outbox.get()
+            for chat_id in self.cfg["allowed_chat_ids"]:
+                try:
+                    self.tg.send(chat_id, text, buttons)
+                except Exception:
+                    log.exception("Ошибка отправки в Telegram")
+                time.sleep(1.05)
 
     def show(self, chat_id: str, text: str, buttons: Optional[list] = None, msg_id: Optional[int] = None) -> None:
         """Обновляет сообщение с кнопками (если нажали кнопку) или присылает новое."""
@@ -1731,7 +1801,45 @@ class Bot:
         return [r for r in self.runs.values() if r.thread is not None]
 
     def queued_runs(self) -> list[SearchRun]:
-        return [r for r in self.runs.values() if r.thread is None]
+        return sorted((r for r in self.runs.values() if r.thread is None), key=lambda r: r.order)
+
+    # --- корзина и прогресс поисков переживают перезапуск ---
+    def _persist_runs(self, force: bool = True) -> None:
+        """Записывает идущие и ждущие поиски на диск. Пустая корзина — пустой список."""
+        now = time.time()
+        if not force and now - getattr(self, "_persisted_at", 0) < 20:
+            return
+        self._persisted_at = now
+        with self.lock:
+            self.state["searches"] = [
+                {"num": r.num, "order": r.order, "confirmed": r.confirmed, "target": r.target.to_dict(),
+                 "job": {k: v for k, v in asdict(r.job).items()}}
+                for r in sorted(self.runs.values(), key=lambda r: r.order)]
+            self.save()
+
+    def _restore_runs(self) -> list[SearchRun]:
+        restored = []
+        fields_ = set(Job.__dataclass_fields__)
+        for d in self.state.get("searches") or []:
+            try:
+                run = SearchRun(int(d["num"]), Target.from_dict(d["target"]))
+                run.job = Job(**{k: v for k, v in d["job"].items() if k in fields_})
+                run.job.target = run.target.to_dict()
+                run.order, run.confirmed = d.get("order", time.time()), d.get("confirmed")
+                run.phase = "ждёт очереди (после перезапуска)"
+            except (KeyError, TypeError, ValueError) as exc:
+                log.warning("Не удалось восстановить поиск %s: %s", d.get("num"), exc)
+                continue
+            for rec in reversed(self.state.get("searched") or []):   # та же запись истории (для дублей)
+                if rec.get("num") == run.num and rec.get("name") == run.target.name and \
+                        rec.get("status") in ("running", "interrupted"):
+                    rec["status"], run.hist = "running", rec
+                    break
+            self.runs[run.num] = run
+            restored.append(run)
+        if restored:
+            self.next_num = max(r.num for r in restored) + 1
+        return restored
 
     def job_running(self) -> bool:
         return bool(self.active_runs())
@@ -1786,7 +1894,7 @@ class Bot:
                 + "\n".join("• " + d for d in dups)
                 + "\n\nЗапустить поиск всё равно? «🚀 Всё равно искать» — да, «❌ Отмена» — нет.")
 
-    def submit_search(self, target: Target, force: bool = False) -> str:
+    def submit_search(self, target: Target, force: bool = False, prio: bool = False) -> str:
         """Запускает поиск, если есть свободный слот (parallel_searches), иначе кладёт в корзину.
         force=True — пользователь видел предупреждение о дубле и всё равно попросил искать."""
         with self.lock:
@@ -1806,7 +1914,21 @@ class Bot:
             searched = self.state.setdefault("searched", [])
             searched.append(run.hist)
             del searched[:-500]                       # помним последние 500 поисков
-            self.save()
+            if prio:                                  # «⚡ Первым» — в самое начало корзины
+                run.order = min([r.order for r in self.runs.values() if r is not run] + [time.time()]) - 2
+            if prio and len(self.active_runs()) >= self.parallel_limit:
+                victim = self._preempt_victim()
+                if victim is not None:
+                    victim.preempt = True
+                    victim.order = run.order + 1      # вернётся первым после приоритетного
+                    victim.stop.set()
+                    victim.pause.clear()
+                    done = f"{victim.job.checked / victim.job.total * 100:.0f}%" if victim.job.total else "диапазон"
+                    self._persist_runs()
+                    return (f"⚡ Поиск #{run.num} — первым: {target.name}, {fmt_date(target.aktiv_seit)}.\n"
+                            f"#{victim.num} ({victim.target.name}) уступает место и уходит в корзину первым, "
+                            f"прогресс сохранён ({done}).")
+            self._persist_runs()
             if len(self.active_runs()) < self.parallel_limit:
                 self._start(run)
                 n = len(self.active_runs())
@@ -1816,8 +1938,15 @@ class Bot:
                    f"{target.name}, {fmt_date(target.aktiv_seit)}.\nВсе {self.parallel_limit} слота заняты — " \
                    f"начнётся сам, как только один освободится."
 
+    def _preempt_victim(self) -> Optional[SearchRun]:
+        """Кого подвинуть ради приоритетного поиска: идущий (не уступающий уже) с наибольшим остатком."""
+        cands = [r for r in self.active_runs() if not r.preempt and not r.user_stopped]
+        if not cands:
+            return None
+        return max(cands, key=lambda r: (r.job.total - r.job.checked) if r.job.total else 10 ** 9)
+
     def _start(self, run: SearchRun) -> None:
-        run.phase = "ищу диапазон ID"
+        run.phase = "ищу диапазон ID" if run.job.first is None else "перебор"
         run.thread = threading.Thread(target=self._run_job, args=(run,), name=f"search-{run.num}", daemon=True)
         run.thread.start()
 
@@ -1831,8 +1960,9 @@ class Bot:
                 self._start(run)
                 started.append(run)
         for run in started:
+            prog = f" — продолжаю с {run.job.checked / run.job.total * 100:.0f}%" if run.job.total and run.job.checked else ""
             self.broadcast(f"▶️ Из корзины в работу — поиск #{run.num}: {run.target.name}, "
-                           f"{fmt_date(run.target.aktiv_seit)}{note_suffix(run.target.note)}")
+                           f"{fmt_date(run.target.aktiv_seit)}{prog}{note_suffix(run.target.note)}")
 
     def _on_match(self, run: SearchRun, m: Match) -> None:
         if m.level == "conflict":
@@ -1856,17 +1986,21 @@ class Bot:
     def _run_job(self, run: SearchRun) -> None:
         job, target = run.job, run.target
         try:
-            job.status = "locating"
-            locator = RangeLocator(self.fetcher, self.anchors, self.cfg, run.stop,
-                                   progress=lambda s: setattr(run, "phase", "диапазон: " + s))
-            job.first, job.last = locator.locate(target.aktiv_seit)
-            share = max(1, len(self.active_runs()))
-            eta = job.total / max(1.0, getattr(self.fetcher, "total_rps", self.cfg["requests_per_second"])) * share / 60
-            self.broadcast(f"📍 Поиск #{run.num} ({target.name}): {fmt_date(target.aktiv_seit)} — ID "
-                           f"{job.first:,}–{job.last:,} ({job.total:,} ID, ~{eta:.0f} мин). Перебираю до конца, "
-                           f"о каждом совпадении сообщу сразу.")
-            job.status, run.phase = "scanning", "перебор"
-            Scanner(self.fetcher, self.cfg, run.stop, run.pause, lambda m: self._on_match(run, m), lambda: None,
+            if job.first is None or job.last is None:        # новый поиск — сначала диапазон ID дня
+                job.status = "locating"
+                locator = RangeLocator(self.fetcher, self.anchors, self.cfg, run.stop,
+                                       progress=lambda s: setattr(run, "phase", "диапазон: " + s))
+                job.first, job.last = locator.locate(target.aktiv_seit)
+                share = max(1, len(self.active_runs()))
+                eta = job.total / max(1.0, getattr(self.fetcher, "total_rps", self.cfg["requests_per_second"])) \
+                    * share / 60
+                self.broadcast(f"📍 Поиск #{run.num} ({target.name}): {fmt_date(target.aktiv_seit)} — ID "
+                               f"{job.first:,}–{job.last:,} ({job.total:,} ID, ~{eta:.0f} мин). Перебираю до конца, "
+                               f"о каждом совпадении сообщу сразу.")
+                self._persist_runs()
+            job.status, run.phase = "scanning", "перебор"         # продолжение — с job.cursor
+            Scanner(self.fetcher, self.cfg, run.stop, run.pause, lambda m: self._on_match(run, m),
+                    lambda: self._persist_runs(force=False),
                     share=lambda: max(1, len(self.active_runs()))).run(job, self.pool)
             job.status = "stopped" if run.stop.is_set() else "done"
         except LocateError as exc:
@@ -1877,20 +2011,28 @@ class Bot:
         except Exception as exc:   # не роняем бота
             log.exception("Ошибка поиска #%s", run.num)
             job.status, job.message = "failed", f"{type(exc).__name__}: {str(exc)[:200]}"
-        finally:
-            # в базу дат — одна запись на искомую дату: подтверждённый/найденный аккаунт или любой этого дня
-            exact = [m["user_id"] for m in job.matches if m["level"] == "exact"]
-            keep = run.confirmed or (exact[0] if exact else None) or job.sample
-            if keep:
-                self.anchors.add(keep, target.aktiv_seit)
+        if run.preempt and not run.user_stopped:              # уступил место «⚡ Первым» — обратно в корзину
             with self.lock:
-                if run.hist is not None:
-                    run.hist["status"] = job.status
-                    run.hist["found"] = [run.confirmed] if run.confirmed else \
-                        [m["user_id"] for m in job.matches if m["level"] in ("exact", "partial")][:5]
-                    self.save()
-                if job.error_ids:
-                    self.leftovers[run.num] = {"target": target, "ids": list(job.error_ids)}
+                run.thread, run.preempt = None, False
+                run.stop = threading.Event()
+                run.phase = "ждёт очереди (уступил место)"
+                job.status = "queued"
+                self._persist_runs()
+            self._start_queued()
+            return
+        # в базу дат — одна запись на искомую дату: подтверждённый/найденный аккаунт или любой этого дня
+        exact = [m["user_id"] for m in job.matches if m["level"] == "exact"]
+        keep = run.confirmed or (exact[0] if exact else None) or job.sample
+        if keep:
+            self.anchors.add(keep, target.aktiv_seit)
+        with self.lock:
+            if run.hist is not None:
+                run.hist["status"] = job.status
+                run.hist["found"] = [run.confirmed] if run.confirmed else \
+                    [m["user_id"] for m in job.matches if m["level"] in ("exact", "partial")][:5]
+                self.save()
+            if job.error_ids:
+                self.leftovers[run.num] = {"target": target, "ids": list(job.error_ids)}
         try:
             buttons = self._watch_buttons(job.matches) or []
             if job.error_ids:
@@ -1906,6 +2048,7 @@ class Bot:
         finally:
             with self.lock:
                 self.runs.pop(run.num, None)   # забываем только после отчёта и мониторинга (запись в истории остаётся)
+            self._persist_runs()
         self._start_queued()
 
     def report(self, run: SearchRun) -> str:
@@ -1972,6 +2115,7 @@ class Bot:
                 return ""
             return f"Поиск #{num} уже закончен."
         if action in ("stop", "ok"):
+            run.user_stopped = True
             if action == "ok" and uid:
                 run.confirmed = uid
             run.stop.set()
@@ -1979,12 +2123,26 @@ class Bot:
             if run.thread is None:              # ещё не начинался — просто убираем
                 with self.lock:
                     self.runs.pop(num, None)
-                    if run.hist is not None and run.hist in self.state.get("searched", []):
+                    if run.hist is not None and run.hist in self.state.get("searched", []) and not run.job.checked:
                         self.state["searched"].remove(run.hist)   # не искали — не дубль
                         self.save()
+                self._persist_runs()
                 return f"🗑 Поиск #{num} убран из ожидания."
             return f"⏹ Останавливаю поиск #{num}…" if action == "stop" else \
                 f"✅ Принято: ID {uid}. Останавливаю поиск #{num}…"
+        if action == "prio" and run.thread is None:      # ждущий в корзине — вперёд, подвинув один из идущих
+            with self.lock:
+                run.order = min(r.order for r in self.runs.values()) - 2
+                victim = self._preempt_victim() if len(self.active_runs()) >= self.parallel_limit else None
+                if victim is not None:
+                    victim.preempt, victim.order = True, run.order + 1
+                    victim.stop.set()
+                    victim.pause.clear()
+                self._persist_runs()
+            if victim is None:
+                self._start_queued()
+                return f"⚡ Поиск #{num} — первым в работу."
+            return f"⚡ Поиск #{num} — первым. #{victim.num} уступает место и уходит в корзину, прогресс сохранён."
         if action == "pause":
             run.pause.set()
             return f"⏸ Поиск #{num} на паузе."
@@ -2155,7 +2313,7 @@ class Bot:
                      + (" — берутся по очереди, как только освобождается слот" if queued else ""))
         for run in queued:
             lines.append("  " + self._run_line(run))
-            rows.append([btn(f"📝 #{run.num}", f"j:note:{run.num}"),
+            rows.append([btn(f"⚡ #{run.num}", f"j:prio:{run.num}"), btn(f"📝 #{run.num}", f"j:note:{run.num}"),
                          btn(f"🗑 Убрать из корзины #{run.num}", f"j:stop:{run.num}")])
         if self.recheck:
             r = self.recheck
@@ -2214,7 +2372,7 @@ class Bot:
         u["step"], u["then"] = None, "card"
         d = u["draft"]
         ready = d.get("name") and d.get("aktiv_seit")
-        rows = [[btn("🔍 Искать", "c:go")]] if ready else []
+        rows = [[btn("🔍 Искать", "c:go"), btn("⚡ Искать первым", "c:prio")]] if ready else []
         rows += [[btn("✏️ Имя", "c:name"), btn("📅 Дата", "c:date"), btn("🏷 Плашки", "c:badges")],
                  [btn("✅ Это AntiHolder" if d.get("anti") else "🛡 Это AntiHolder?", "c:anti")],
                  [btn("📝 Заметка", "c:note"), btn("❌ Отмена", "c:cancel")]]
@@ -2224,7 +2382,7 @@ class Bot:
         dups = self.find_duplicates(d.get("name"), d_date) if ready else []
         if dups:
             hint = "\n\n" + self.duplicate_warning(d["name"], d_date, dups)
-            rows[0] = [btn("🚀 Всё равно искать", "c:force")]   # вместо «Искать» — явное подтверждение
+            rows[0] = [btn("🚀 Всё равно искать", "c:force"), btn("⚡ Всё равно — первым", "c:forceprio")]
         self.show(chat_id, f"{title}:\n\n{self.draft_text(d)}{hint}", rows, msg_id)
 
     def ask_note(self, chat_id: str, msg_id: Optional[int] = None) -> None:
@@ -2288,7 +2446,7 @@ class Bot:
         else:
             self.badge_picker(chat_id, msg_id)
 
-    def confirm(self, chat_id: str, msg_id: Optional[int] = None, force: bool = False) -> None:
+    def confirm(self, chat_id: str, msg_id: Optional[int] = None, force: bool = False, prio: bool = False) -> None:
         u = self.ui(chat_id)
         d = u["draft"]
         date_ = parse_date(d.get("aktiv_seit") or "")
@@ -2303,7 +2461,7 @@ class Bot:
         self.state["ui"][chat_id] = {"step": None, "draft": {}, "then": "flow"}
         if msg_id:
             self.tg.edit(chat_id, msg_id, f"✅ Принято:\n\n{self.draft_text(target.to_dict())}")
-        self.tg.send(chat_id, self.submit_search(target, force=True), [[btn("📋 Задачи", "t:refresh")]])
+        self.tg.send(chat_id, self.submit_search(target, force=True, prio=prio), [[btn("📋 Задачи", "t:refresh")]])
 
     def set_draft_from_target(self, chat_id: str, target: Target, title: str) -> None:
         u = self.ui(chat_id)
@@ -3137,6 +3295,8 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
                 self.confirm(chat_id, msg_id)
             elif act == "force":
                 self.confirm(chat_id, msg_id, force=True)
+            elif act in ("prio", "forceprio"):
+                self.confirm(chat_id, msg_id, force=act == "forceprio", prio=True)
             elif act == "cancel":
                 self.state["ui"][chat_id] = {"step": None, "draft": {}, "then": "flow"}
                 self.tg.edit(chat_id, msg_id, "❌ Отменено.")
@@ -3211,7 +3371,7 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
             note = self.run_action(int(parts[2]), parts[1], uid)
             if note:
                 self.tg.send(chat_id, note)
-            if parts[1] in ("pause", "resume", "stop", "restop", "rmre", "par"):
+            if parts[1] in ("pause", "resume", "stop", "restop", "rmre", "par", "prio"):
                 self.screen_tasks(chat_id, msg_id)
         elif kind == "s":
             self.screen_status(chat_id, msg_id)
@@ -3434,8 +3594,14 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
         self.tg.call("setMyCommands", commands=[{"command": "start", "description": "Меню и помощь"},
                                                 {"command": "status", "description": "Статус"},
                                                 {"command": "cancel", "description": "Сбросить ввод"}])
+        self.outbox = queue.Queue()
+        threading.Thread(target=self._outbox_loop, name="tg-outbox", daemon=True).start()
         threading.Thread(target=self.monitor_loop, name="monitor", daemon=True).start()
         self.web_error = self.start_web()
+        if self.restored:
+            self.broadcast(f"♻️ После перезапуска вернул поиски ({len(self.restored)}), прогресс сохранён:\n"
+                           + "\n".join("  " + self._run_line(r) for r in self.restored))
+            self._start_queued()
         for chat_id in self.cfg["allowed_chat_ids"]:
             self.tg.send(chat_id, "🤖 Бот запущен. Меню — кнопками внизу, или пришли скриншот профиля.",
                          keyboard=MAIN_KEYBOARD)

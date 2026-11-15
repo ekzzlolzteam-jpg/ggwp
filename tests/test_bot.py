@@ -234,6 +234,16 @@ class TestScanner(unittest.TestCase):
         self.assertIsNone(kb.match_profile(t, kb.Profile(1, "peter", d, {})))
 
 
+def wait_for(cond, what, timeout=10.0):
+    """Ждёт условия (поиски идут в потоках)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"не дождались: {what}")
+
+
 class FakeTG:
     """Запоминает, что бот отправил/отредактировал; кнопки последнего экрана — в self.buttons."""
 
@@ -506,8 +516,9 @@ class TestButtonsUI(UIBase):
         self.assertIn((ids[600], d), self.bot.anchors.items())          # дата найденного — в базу дат
         self.assertEqual(self.bot.runs, {}, "закончившийся поиск забыт")
         state = json.loads((Path(self.tmp.name) / "state.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(state), {"offset", "watch", "ui", "searched"},
-                         "на диске только мониторинг, ввод и история поисков (для дублей)")
+        self.assertEqual(set(state), {"offset", "watch", "ui", "searched", "searches"},
+                         "на диске: мониторинг, ввод, история поисков и корзина")
+        self.assertEqual(state["searches"], [], "поиск закончен — корзина на диске пустая")
         self.assertEqual(state["searched"][0]["found"], [ids[600]])
         self.assertIn("added", state["watch"][str(ids[600])])
         self.assertEqual(state["watch"][str(ids[600])]["aktiv_seit"], "09.09.2016")
@@ -1221,6 +1232,145 @@ class TestAntiHolder(UIBase):
         self.bot.handle_callback(self.CHAT, "w:delask:5", 7)
         self.press("Да, убрать")                               # обычный аккаунт — одно подтверждение
         self.assertNotIn("5", self.bot.state["watch"])
+
+
+class TestQueueSurvivesRestart(UIBase):
+    def test_queue_and_progress_saved_and_restored(self):
+        self.site.gate = threading.Event()                 # запросы «висят» — поиски не заканчиваются
+        self.bot.cfg["parallel_searches"] = 1
+        self.start_search("Willi 01.10.2016")              # #1 в работе
+        self.start_search("Anna 02.10.2016")               # #2 в корзине
+        run2 = self.bot.runs[2]                            # прогресс поиска (как будто частично пройден)
+        run2.job.first, run2.job.last, run2.job.cursor, run2.job.checked = 1000, 1999, 1500, 500
+        self.bot._persist_runs()
+        state = json.loads((Path(self.tmp.name) / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual([d["num"] for d in state["searches"]], [1, 2])
+        # «свет выключили»: новый бот с той же папкой данных
+        bot2 = kb.Bot(dict(self.bot.cfg), Path(self.tmp.name) / "config.json")
+        try:
+            self.assertEqual(sorted(bot2.runs), [1, 2], "корзина и идущий поиск не пропали")
+            r2 = bot2.runs[2]
+            self.assertEqual((r2.job.first, r2.job.last, r2.job.cursor, r2.job.checked), (1000, 1999, 1500, 500),
+                             "прогресс сохранён — продолжит с того же места")
+            self.assertEqual(r2.target.name, "Anna")
+            self.assertEqual(bot2.runs[1].target.name, "Willi")
+            self.assertEqual(bot2.next_num, 3, "номера продолжаются")
+            self.assertEqual(len(bot2.restored), 2)
+            self.assertTrue(bot2.find_duplicates("Willi", date(2016, 10, 1))[0].startswith("🔄"), "дубль — идущий поиск")
+        finally:
+            bot2.pool.shutdown(wait=False)
+        self.site.gate.set()
+        self.wait_all()
+        state = json.loads((Path(self.tmp.name) / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["searches"], [], "корзина опустела — на диске тоже пусто")
+
+    def test_resumed_search_does_not_locate_again(self):
+        d = date(2016, 10, 1)
+        ids = self.site.ids_on(d)
+        self.site.error_rate = 0
+        run = kb.SearchRun(5, kb.Target("Willi", d))
+        run.job.first, run.job.last = ids[0], ids[-1]
+        run.job.cursor = ids[len(ids) // 2]
+        run.job.checked = start_checked = 777
+        self.bot.runs[5] = run
+        self.bot._start_queued()
+        self.wait_all()
+        everything = "\n".join(self.tg.sent)
+        self.assertNotIn("📍 Поиск #5", everything, "диапазон не ищется заново")
+        self.assertIn("Поиск #5 завершён", everything)
+        self.assertEqual(run.job.checked + len(run.job.error_ids),
+                         start_checked + (ids[-1] - ids[len(ids) // 2] + 1), "досчитал только остаток")
+
+
+class TestPriority(UIBase):
+    def test_priority_replaces_one_running_and_keeps_its_progress(self):
+        self.site.gate = threading.Event()
+        self.bot.cfg["parallel_searches"] = 1
+        self.start_search("Willi 01.10.2016")              # #1 идёт
+        self.start_search("Anna 02.10.2016")               # #2 ждёт в корзине
+        self.text("Privat 05.10.2016")
+        self.press("Искать первым")                        # #3 — приоритет
+        self.assertIn("уступает место", self.tg.sent[-1])
+        wait_for(lambda: 3 in self.bot.runs and self.bot.runs[3].thread is not None, "#3 пошёл в работу")
+        wait_for(lambda: self.bot.runs[1].thread is None, "#1 ушёл в корзину")
+        self.assertEqual([r.num for r in self.bot.queued_runs()], [1, 2], "#1 — первым в корзине, затем #2")
+        self.assertEqual([r.num for r in self.bot.active_runs()], [3])
+        self.text(kb.M_TASKS)
+        self.assertIn("⚡ #2", str(self.tg.buttons), "из корзины тоже можно «⚡ первым»")
+        self.site.gate.set()
+        self.wait_all()
+        everything = "\n".join(self.tg.sent)
+        for n in (1, 2, 3):
+            self.assertIn(f"Поиск #{n} завершён", everything)
+
+
+class TestProxyFailover(unittest.TestCase):
+    def test_dead_proxy_is_paused_reported_and_kept(self):
+        notes = []
+        good, bad = "socks5://u:p@1.1.1.1:1", "socks5://u:p@2.2.2.2:2"
+        f = kb.Fetcher(dict(CFG, proxy_urls=[bad, good], requests_per_second=1000, max_retries=3,
+                            proxy_fail_threshold=3), notify=notes.append)
+        state = {"bad_alive": False}
+
+        class Sess:
+            def __init__(self, url):
+                self.url = url
+
+            def get(self, url, timeout=None, headers=None):
+                if self.url == bad and not state["bad_alive"]:
+                    raise kb.requests.exceptions.ConnectTimeout("dead")
+                return type("R", (), {"status_code": 404, "text": ""})()
+        f._session = lambda lane: Sess(lane.url)
+        for uid in range(40):
+            self.assertEqual(f.get(uid).status, "missing", "каждый запрос всё равно получил ответ")
+        bad_lane = next(x for x in f.lanes if x.url == bad)
+        self.assertTrue(bad_lane.dead)
+        self.assertGreater(bad_lane.pause_until, time.monotonic(), "нерабочий прокси на паузе")
+        self.assertEqual(sum("перестал работать" in n for n in notes), 1, "сообщение — один раз")
+        self.assertIn("Из списка не удаляю", notes[0])
+        self.assertEqual(len(f.lanes), 2, "прокси остался в списке")
+        good_lane = next(x for x in f.lanes if x.url == good)
+        before = bad_lane.requests
+        for uid in range(40, 60):
+            f.get(uid)
+        self.assertEqual(bad_lane.requests, before, "пока на паузе — запросы идут через другой")
+        self.assertGreater(good_lane.requests, 20)
+        state["bad_alive"] = True                          # ожил — после паузы снова в работе
+        bad_lane.pause_until = 0
+        for uid in range(60, 80):
+            f.get(uid)
+        self.assertFalse(bad_lane.dead)
+        self.assertTrue(any("снова работает" in n for n in notes))
+
+    def test_telegram_flood_wait_does_not_freeze_buttons(self):
+        api = kb.TelegramAPI("123:abc")
+        api.http = type("H", (), {"post": lambda *a, **k: type("R", (), {
+            "json": lambda self: {"ok": False, "error_code": 429, "parameters": {"retry_after": 900}}})()})()
+        t0 = time.time()
+        self.assertIsNone(api.call("sendMessage", chat_id="1", text="x"))
+        self.assertLess(time.time() - t0, 2, "кнопка не ждёт 15 минут")
+
+    def test_notifications_go_through_queue(self):
+        tmp = tempfile.TemporaryDirectory()
+        bot = kb.Bot(dict(CFG, data_dir=tmp.name, allowed_chat_ids=["1"], telegram_token="x"))
+        slow = threading.Event()
+
+        class SlowTG(FakeTG):
+            def send(self, *a, **k):
+                slow.wait(5)
+                return super().send(*a, **k)
+        bot.tg = SlowTG()
+        bot.outbox = kb.queue.Queue()
+        threading.Thread(target=bot._outbox_loop, name="tg-outbox", daemon=True).start()
+        t0 = time.time()
+        for i in range(5):
+            bot.broadcast(f"сообщение {i}")
+        self.assertLess(time.time() - t0, 0.5, "поиск/мониторинг не ждут Telegram")
+        slow.set()
+        wait_for(lambda: len(bot.tg.sent) == 5, "очередь всё отправила")
+        self.assertEqual(bot.tg.sent, [f"сообщение {i}" for i in range(5)], "порядок сохранён")
+        bot.pool.shutdown()
+        tmp.cleanup()
 
 
 class TestDuplicates(UIBase):
