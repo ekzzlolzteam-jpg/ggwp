@@ -2331,10 +2331,7 @@ class Bot:
                     self.state["watch"][key]["anti"] = True
             self.save()
         self.monitor_wakeup.set()
-        anti = "\n🛡 AntiHolder — защищён от удаления" if target is not None and target.anti else ""
-        self.broadcast(f"👁 Слежу за {plink(uid, name)}{note_suffix(note)}{anti}\n"
-                       f"Проверка каждые {self.cfg['monitor_minutes_min']}–{self.cfg['monitor_minutes_max']} мин."
-                       + ("" if note else "\nЧтобы подписать, чей это аккаунт: «👁 Мониторинг» → 📝."))
+        self.broadcast(f"👁 Слежу: {self.watch_label(key, self.state['watch'][key])}")
         return True
 
     def set_watch_note(self, key: str, note: str) -> None:
@@ -2354,9 +2351,9 @@ class Bot:
 
     @staticmethod
     def watch_label(key: str, w: dict) -> str:
-        """«Arne Schwarzmann (ID 123) — 📝 Петя, Audi A4» — заметка видна в каждом сообщении."""
-        return plink(key, w.get("name")) + (f" (ID {key})" if w.get("name") else "") + \
-            (f" — 📝 {w['note']}" if w.get("note") else "") + (" · 🛡 AntiHolder" if w.get("anti") else "")
+        """«🛡 Arne Schwarzmann · 📝 Петя» — имя кликабельное, заметка и AntiHolder видны в каждом сообщении."""
+        return ("🛡 " if w.get("anti") else "") + plink(key, w.get("name")) + \
+            (f" · 📝 {w['note']}" if w.get("note") else "")
 
     def check_watch(self, key: str) -> list[str]:
         """Проверяет один аккаунт. Возвращает сообщения для отправки."""
@@ -2375,9 +2372,9 @@ class Bot:
                 # ошибка/пустая страница: список «виденных» НЕ трогаем, иначе всё придёт как новое
                 w["fails"] = w.get("fails", 0) + 1
                 if res.status == "missing" and w["fails"] == 3:
-                    out.append(f"⚠️ Профиль {label} не открывается (удалён?)")
+                    out.append(f"⚠️ {label}: профиль не открывается (удалён?)")
                 elif manual:
-                    out.append(f"⚠️ {label}: не удалось открыть профиль ({res.error or res.status}), повторю позже.")
+                    out.append(f"⚠️ {label}: не открылся ({res.error or res.status}), повторю позже")
                 w["next"] = now + 5 * 60
                 return out
             prof = res.profile
@@ -2392,7 +2389,7 @@ class Bot:
             if w["seen"] is None:
                 w["seen"] = sorted(current)
                 titles.update({ad_id: ad.get("title", "") for ad_id, ad in current.items()})
-                out.append(f"📋 {label}: сейчас {len(current)} объявл. — запомнил, буду присылать только новые.")
+                out.append(f"📋 {label}: {len(current)} объявл. — дальше только новые")
             else:
                 seen = set(w["seen"])
                 fresh = []
@@ -2409,17 +2406,17 @@ class Bot:
                     w.setdefault("new_ads", []).append({
                         "id": ad_id, "title": ad.get("title", ""), "price": ad.get("price", ""),
                         "url": ad.get("url", ""), "at": now, "was": old_title})
-                    head = f"🆕 Новое объявление у {label}" if not old_title else \
-                        f"✏️ Объявление заменено у {label}\nбыло: {old_title}"
-                    out.append(f"{head}\n\n{link(ad.get('title') or 'без названия', ad.get('url'))}"
-                               + (f"\n💶 {ad['price']}" if ad.get("price") else ""))
+                    out.append(("🆕 " if not old_title else "✏️ ") + f"{label}\n"
+                               + link(ad.get("title") or "без названия", ad.get("url"))
+                               + (f" · {ad['price']}" if ad.get("price") else "")
+                               + (f"\nбыло: {old_title}" if old_title else ""))
                 w["new_ads"] = w.get("new_ads", [])[-300:]
                 # объединяем, а не заменяем: временно скрытое объявление не придёт повторно
                 w["seen"] = sorted(seen | set(current), key=lambda x: int(x) if x.isdigit() else 0)[-3000:]
                 # названия нужны только для объявлений, которые сейчас на странице (ловим замену названия)
                 w["titles"] = {ad_id: titles.get(ad_id, ad.get("title", "")) for ad_id, ad in current.items()}
                 if (manual or self.cfg.get("monitor_every_check")) and not out:
-                    out.append(f"✅ {label}: новых объявлений нет (на странице {len(current)}).")
+                    out.append(f"✅ {label}: новых нет ({len(current)})")
             w["last"] = now
             lo, hi = self.cfg["monitor_minutes_min"], self.cfg["monitor_minutes_max"]
             w["next"] = now + random.uniform(lo, hi) * 60
@@ -2453,23 +2450,19 @@ class Bot:
                 del reg[k]
 
     def new_ads_text(self, keys: list[str]) -> str:
-        """Список всех новых объявлений, замеченных после того, как аккаунт встал в мониторинг."""
+        """Новые объявления, замеченные после добавления в мониторинг (новые сверху)."""
         blocks = []
         for key in keys:
             w = self.state["watch"].get(key)
             if w is None:
                 continue
             ads = w.get("new_ads") or []
-            head = f"📜 {self.watch_label(key, w)} — новых объявлений: {len(ads)}"
-            if not ads:
-                blocks.append(head + "\n   пока ни одного нового с момента добавления в мониторинг")
-                continue
+            head = f"📜 {self.watch_label(key, w)} · новых {len(ads)}"
             lines = [head]
-            for i, ad in enumerate(ads, 1):
+            for ad in reversed(ads):
                 when = time.strftime("%d.%m %H:%M", time.localtime(ad.get("at", 0)))
-                was = f" (вместо «{ad['was']}»)" if ad.get("was") else ""
-                lines.append(f"{i}. {when} — {link(ad.get('title') or 'без названия', ad.get('url'))}{was}"
-                             + (f" — {ad['price']}" if ad.get("price") else ""))
+                lines.append(f"{when} · {link(ad.get('title') or 'без названия', ad.get('url'))}"
+                             + (f" · {ad['price']}" if ad.get("price") else "") + (" ✏️" if ad.get("was") else ""))
             blocks.append("\n".join(lines))
         return "\n\n".join(blocks) or "В мониторинге никого нет."
 
@@ -2481,13 +2474,12 @@ class Bot:
                       reverse=True)
 
     def active_accounts_text(self) -> tuple[str, Optional[list]]:
-        """«🔥 Активные»: кто заливал товар с момента добавления в мониторинг + кнопки на их карточки."""
+        """«🔥 Активные»: кто заливал товар после добавления в мониторинг + кнопки на их карточки."""
         keys = self.active_watch_keys()
         total = len(self.state["watch"])
         if not keys:
-            return (f"🔥 Активных пока нет: ни один из {total} аккаунтов не заливал новых объявлений "
-                    f"с момента добавления в мониторинг."), None
-        lines = [f"🔥 Активные аккаунты — заливали товар после начала мониторинга: {len(keys)} из {total}"]
+            return f"🔥 Активных нет · 0/{total}", None
+        lines = [f"🔥 Активные · {len(keys)}/{total}"]
         buttons = []
         for i, key in enumerate(keys, 1):
             w = self.state["watch"][key]
@@ -2496,11 +2488,9 @@ class Bot:
             n_repl = len(ads) - n_new
             last_ad = max(ads, key=lambda a: a.get("at", 0))
             when = time.strftime("%d.%m %H:%M", time.localtime(last_ad.get("at", 0)))
-            counts = f"🆕 {n_new}" + (f" · ✏️ {n_repl}" if n_repl else "")
-            lines.append(f"\n{i}. {self.watch_label(key, w)}\n   {counts} · последнее {when}: "
-                         f"{link(last_ad.get('title') or 'без названия', last_ad.get('url'))}")
+            lines.append(f"{i}. {self.watch_label(key, w)} · 🆕{n_new}" + (f" ✏️{n_repl}" if n_repl else "")
+                         + f" · {when}")
             buttons.append(btn(f"{i}. {(w.get('note') or w.get('name') or key)[:14]}", f"w:card:{key}"))
-        lines.append("\nНажми на аккаунт — откроется его карточка (там «📜 Новые» — все его объявления).")
         return "\n".join(lines), chunked(buttons, 3)
 
     def refresh_views(self) -> int:
@@ -2711,6 +2701,15 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
         finally:
             busy.release()
 
+    def send_export(self, chat_id: str) -> None:
+        """Кнопка «📥 Файлом»: сразу отвечает, а таблицу собирает в фоне и присылает файлом."""
+        if not self.state["watch"]:
+            self.tg.send(chat_id, "В мониторинге никого нет — выгружать нечего.")
+            return
+        n = sum(1 for w in self.state["watch"].values() for r in (w.get("ads") or {}).values() if not r.get("gone"))
+        self.tg.send(chat_id, f"⏳ Собираю таблицу ({n} объявл.)…")
+        threading.Thread(target=self._send_report, args=([chat_id], False), daemon=True).start()
+
     def stats_due(self) -> bool:
         """Пора молча собрать просмотры (раз в stats_minutes)."""
         mins = float(self.cfg.get("stats_minutes") or 0)
@@ -2791,14 +2790,14 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
     def report_link_text(self) -> str:
         if getattr(self, "web", None) is None:
             why = getattr(self, "web_error", None) or "ещё не запущена"
-            return f"⚠️ Ссылка недоступна: {why}. Пока можно выгрузить файлом — «📥 Файлом»."
+            return f"⚠️ Ссылка недоступна: {why}. Можно выгрузить «📥 Файлом»."
         port, tok = self.web.server_address[1], self.web_token()
-        lines = ["🔗 Таблица объявлений — постоянная ссылка, всегда свежие данные (страница обновляется сама):",
-                 f"💻 На этом компьютере: http://127.0.0.1:{port}/r/{tok}"]
+        lines = ["🔗 Таблица — всегда свежая, обновляется сама",
+                 f"💻 http://127.0.0.1:{port}/r/{tok}"]
         ip = self.lan_ip() if self.cfg.get("web_lan") else None
         if ip:
-            lines.append(f"📱 С телефона в той же Wi-Fi: http://{ip}:{port}/r/{tok}")
-        lines.append("Сохрани в закладки. Работает, пока запущен бот. Просмотры обновляются раз в час.")
+            lines.append(f"📱 http://{ip}:{port}/r/{tok} (та же Wi-Fi)")
+        lines.append("Работает, пока запущен бот.")
         return "\n".join(lines)
 
     def monitor_loop(self) -> None:
@@ -2811,8 +2810,7 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
                     n = len(self.state["watch"].get(key, {}).get("new_ads") or [])
                     for text in messages:
                         new_ad = text.startswith(("🆕", "✏️"))
-                        self.broadcast(text, [[btn(f"📜 Все новые у этого аккаунта ({n})", f"w:ads:{key}")]]
-                                       if new_ad else None)
+                        self.broadcast(text, [[btn(f"📜 Все новые ({n})", f"w:ads:{key}")]] if new_ad else None)
                 if self.stats_due():
                     self.collect_stats()
             except Exception:
@@ -2831,7 +2829,7 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
     MONITOR_PAGE = 15     # аккаунтов на странице: одна кнопка на аккаунт, 3 в ряд
 
     def screen_monitor(self, chat_id: str, msg_id: Optional[int] = None, page: Optional[int] = None) -> None:
-        """Компактный список: одна строка и одна кнопка на аккаунт; всё остальное — в карточке."""
+        """Список: одна короткая строка и одна кнопка на аккаунт; подробности — в карточке."""
         w = self.state["watch"]
         lo, hi = self.cfg["monitor_minutes_min"], self.cfg["monitor_minutes_max"]
         keys = list(w)
@@ -2840,42 +2838,34 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
         page = u.get("mon_page", 0) if page is None else page
         page = min(max(0, page), pages - 1)
         u["mon_page"] = page
-        lines = [f"👁 Мониторинг (проверка каждые {lo}–{hi} мин) — аккаунтов: {len(keys)}"]
-        rows = [[btn("➕ Добавить", "w:new")] + ([btn(f"🔄 Проверить всех ({len(keys)})", "w:all")] if w else [])]
+        lines = [f"👁 Мониторинг · {len(keys)} акк." + (f" · стр. {page + 1}/{pages}" if pages > 1 else "")]
+        rows = [[btn("➕ Добавить", "w:new")] + ([btn("🔄 Проверить всех", "w:all")] if w else [])]
         if w:
             n_active = len(self.active_watch_keys())
             n_ads = sum(len(x.get("ads") or {}) for x in w.values())
-            rows.append([btn("🔗 Ссылка на таблицу", "w:link"), btn(f"📥 Файлом ({n_ads})", "w:export")])
-            rows.append([btn("📜 Новые текстом", "w:ads:*"), btn(f"🔥 Активные ({n_active})", "w:active")])
+            rows.append([btn("🔗 Таблица", "w:link"), btn(f"📥 Файлом ({n_ads})", "w:export"),
+                         btn(f"🔥 Активные ({n_active})", "w:active")])
         start = page * self.MONITOR_PAGE
         acc_buttons = []
         for i, key in enumerate(keys[start:start + self.MONITOR_PAGE], start + 1):
             item = w[key]
-            last = time.strftime("%H:%M", time.localtime(item["last"])) if item.get("last") else "—"
             n_new = len(item.get("new_ads") or [])
             name = item.get("name") or f"ID {key}"
-            since = self.watch_added_str(item, "%d.%m").replace("не позже ", "≤")
-            lines.append(f"{i}. {'🛡 ' if item.get('anti') else ''}{name}" + (f" — 📝 {item['note']}" if item.get("note") else "")
-                         + (f" · с {since}" if since else "")
-                         + f" · {len(item.get('seen') or [])} объявл." + (f" · 🆕{n_new}" if n_new else "")
-                         + f" · {last}")
+            lines.append(f"{i}. {'🛡 ' if item.get('anti') else ''}{name}"
+                         + (f" — {item['note']}" if item.get("note") else "") + (f" · 🆕{n_new}" if n_new else ""))
             acc_buttons.append(btn(f"{i}. {'🛡' if item.get('anti') else ''}{(item.get('note') or name)[:14]}",
                                    f"w:card:{key}"))
         rows += chunked(acc_buttons, 3)
         if not w:
-            lines.append("Пока никого. Найденные поиском добавляются сами, или нажми «➕ Добавить».")
-        else:
-            lines.append("\nНажми на аккаунт — откроется карточка: проверить, новые объявления, заметка, убрать.")
+            lines.append("Пусто. Найденные поиском добавляются сами.")
         if pages > 1:
-            lines.append(f"Страница {page + 1} из {pages}")
             rows.append([btn("◀️", f"w:pg:{page - 1}") if page > 0 else btn("·", "noop"),
                          btn(f"{page + 1}/{pages}", "noop"),
                          btn("▶️", f"w:pg:{page + 1}") if page < pages - 1 else btn("·", "noop")])
         every = self.cfg.get("monitor_every_check")
-        rows.append([btn(f"⏱ Интервал: {lo}–{hi} мин", "w:int"),
-                     btn("🔔 О каждой проверке: " + ("вкл" if every else "выкл"), "w:every")])
         dh = int(self.cfg.get("delta_hours") or 3)
-        rows.append([btn(f"📊 Δ просмотров за {dh} ч", "w:rep")] + ([btn("🧹 Очистить", "w:clearask")] if w else []))
+        rows.append([btn(f"⏱ {lo}–{hi} мин", "w:int"), btn("🔔 " + ("вкл" if every else "выкл"), "w:every"),
+                     btn(f"📊 Δ {dh} ч", "w:rep")] + ([btn("🧹", "w:clearask")] if w else []))
         self.show(chat_id, "\n".join(lines), rows, msg_id)
 
     def screen_watch_card(self, chat_id: str, key: str, msg_id: Optional[int] = None, note: str = "") -> None:
@@ -2883,31 +2873,31 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
         if item is None:
             self.screen_monitor(chat_id, msg_id)
             return
-        last = time.strftime("%d.%m %H:%M", time.localtime(item["last"])) if item.get("last") else "ещё не было"
+        last = time.strftime("%d.%m %H:%M", time.localtime(item["last"])) if item.get("last") else "—"
         n_new = len(item.get("new_ads") or [])
-        added = self.watch_added_str(item, "%d.%m.%Y %H:%M") or "неизвестно (добавлен до обновления бота)"
-        lines = [f"👤 {plink(key, item.get('name'))} (ID {key})",
-                 f"📝 Заметка: {item.get('note') or '—'}",
-                 "🛡 AntiHolder: да — защищён от удаления" if item.get("anti") else "🛡 AntiHolder: нет",
-                 f"📅 Добавлен в мониторинг: {added}",
-                 f"Объявлений на странице: {len(item.get('seen') or [])}",
-                 f"Новых замечено с начала мониторинга: {n_new}",
-                 f"Последняя проверка: {last}"]
+        added = self.watch_added_str(item, "%d.%m.%Y %H:%M") or "дата неизвестна"
+        lines = [f"👤 {plink(key, item.get('name'))} · ID {key}"]
+        if item.get("note"):
+            lines.append(f"📝 {item['note']}")
+        if item.get("anti"):
+            lines.append("🛡 AntiHolder — защищён от удаления")
+        lines += [f"📅 в мониторинге с {added}",
+                  f"📦 {len(item.get('seen') or [])} объявл." + (f" · 🆕 {n_new}" if n_new else ""),
+                  f"🕓 проверка {last}"]
         if note:
             lines.append("\n" + note)
-        rows = [[btn("🔍 Проверить сейчас", f"w:chk:{key}"), btn(f"📜 Новые ({n_new})", f"w:ads:{key}")],
+        rows = [[btn("🔍 Проверить", f"w:chk:{key}"), btn(f"📜 Новые ({n_new})", f"w:ads:{key}")],
                 [btn("📝 Заметка", f"w:note:{key}"), btn("🗑 Убрать", f"w:delask:{key}")],
                 [btn("🔓 Снять AntiHolder", f"w:antiask:{key}") if item.get("anti")
-                 else btn("🛡 Пометить AntiHolder", f"w:anti:{key}")],
-                [btn("⬅️ К списку", "w:list")]]
+                 else btn("🛡 AntiHolder", f"w:anti:{key}")],
+                [btn("⬅️ Назад", "w:list")]]
         self.show(chat_id, "\n".join(lines), rows, msg_id)
 
     def screen_interval(self, chat_id: str, msg_id: Optional[int]) -> None:
         cur = (self.cfg["monitor_minutes_min"], self.cfg["monitor_minutes_max"])
         rows = [[btn(("✅ " if (lo, hi) == cur else "") + f"{lo}–{hi} мин", f"w:iv:{lo}:{hi}")
                  for lo, hi in INTERVAL_CHOICES], [btn("⬅️ Назад", "w:list")]]
-        self.show(chat_id, "⏱ Как часто проверять новые объявления?\n(время каждый раз случайное в этих пределах)",
-                  rows, msg_id)
+        self.show(chat_id, "⏱ Как часто проверять?", rows, msg_id)
 
     # ------------------------------------------------------------------
     # прокси и скорость
@@ -3030,7 +3020,7 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
             if not self.add_watch(uid, note=note):
                 if note:
                     self.set_watch_note(str(uid), note)
-                self.tg.send(chat_id, "Этот профиль уже в мониторинге" + (" — заметку обновил." if note else "."))
+                self.tg.send(chat_id, "Уже в мониторинге" + (" · заметка обновлена" if note else ""))
             self.screen_monitor(chat_id)
         elif step == "run_note":
             num = u.pop("run_num", None)
@@ -3048,7 +3038,7 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
             if key:
                 note = "" if text.strip() in ("-", "—") else re.sub(r"\s+", " ", text).strip()[:200]
                 self.set_watch_note(key, note)
-                self.screen_watch_card(chat_id, key, note="✅ Заметка сохранена." if note else "Заметка убрана.")
+                self.screen_watch_card(chat_id, key, note="✅ Сохранено" if note else "Заметка убрана")
             else:
                 self.screen_monitor(chat_id)
         else:
@@ -3233,12 +3223,11 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
             if act == "add":
                 uid = int(parts[2])
                 if not self.add_watch(uid, note=self.notes_by_uid.get(uid, ""), target=self.targets_by_uid.get(uid)):
-                    self.tg.send(chat_id, "Этот профиль уже в мониторинге.")
+                    self.tg.send(chat_id, "Уже в мониторинге")
                 return
             if act == "new":
                 u["step"] = "watch"
-                self.show(chat_id, "➕ Пришли ID пользователя или ссылку на профиль (…userId=12345).\n"
-                                   "Через пробел можно сразу заметку — чей аккаунт:\n12345678 Петя, Audi A4",
+                self.show(chat_id, "➕ ID или ссылка на профиль, через пробел — заметка\nНапример: 12345678 Петя, Audi A4",
                           [[btn("⬅️ Назад", "w:list")]], msg_id)
                 return
             if act == "pg":
@@ -3263,8 +3252,8 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
                     return
                 u["step"], u["watch_key"] = "watch_note", key
                 cur = item.get("note")
-                self.show(chat_id, f"📝 Заметка к {item.get('name') or key} (ID {key}) — чей это аккаунт?\n"
-                                   + (f"Сейчас: {cur}\n" if cur else "") + "Напиши новую («-» — убрать).",
+                self.show(chat_id, f"📝 {item.get('name') or key} — чей аккаунт?"
+                                   + (f"\nСейчас: {cur}" if cur else "") + "\n«-» — убрать",
                           [[btn("⬅️ Назад", f"w:card:{key}")]], msg_id)
                 return
             if act == "every":
@@ -3345,14 +3334,12 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
                 if item is None:
                     self.screen_monitor(chat_id, msg_id)
                     return
-                self.show(chat_id, f"🗑 Убрать из мониторинга {self.watch_label(parts[2], item)}?\n"
-                                   f"Новые объявления по нему больше не будут приходить.",
+                self.show(chat_id, f"🗑 Убрать {self.watch_label(parts[2], item)} из мониторинга?",
                           [[btn("✅ Да, убрать", f"w:del:{parts[2]}"), btn("❌ Нет", f"w:card:{parts[2]}")]], msg_id)
                 return
             if act == "chk":
                 self.request_check([parts[2]])
-                self.screen_watch_card(chat_id, parts[2], msg_id,
-                                       note="🔍 Проверяю… результат придёт отдельным сообщением.")
+                self.screen_watch_card(chat_id, parts[2], msg_id, note="🔍 Проверяю…")
                 return
             if act == "del":
                 with self.lock:
@@ -3363,8 +3350,7 @@ if (store.get("ka_q")) {{ qBox.value = store.get("ka_q"); filter(); }}
                         self.save()
             elif act == "all":
                 self.request_check(list(self.state["watch"]))
-                self.tg.send(chat_id, f"🔍 Проверяю все {len(self.state['watch'])} аккаунтов — по каждому придёт "
-                                      f"результат: новые объявления или «новых нет».")
+                self.tg.send(chat_id, f"🔍 Проверяю {len(self.state['watch'])} аккаунтов")
             elif act == "int":
                 self.screen_interval(chat_id, msg_id)
                 return

@@ -303,7 +303,7 @@ class TestMonitor(unittest.TestCase):
             bot.state["watch"]["5"] = {"name": "", "seen": None, "next": 0, "fails": 0}
             pages += [page(["1", "2"]), kb.FetchResult("error", error="HTTP 403"), page(["1", "3"]), page(["1", "2", "3"])]
             msgs = [bot.check_watch("5") for _ in range(4)]
-            self.assertIn("сейчас 2 объявл.", msgs[0][0])            # первый раз — без спама
+            self.assertIn("2 объявл. — дальше только новые", msgs[0][0])            # первый раз — без спама
             self.assertEqual(msgs[1], [])                              # ошибка не сбрасывает «виденные»
             self.assertEqual(len(msgs[2]), 1)
             self.assertIn("Ad 3", msgs[2][0])
@@ -613,7 +613,7 @@ class TestButtonsUI(UIBase):
         self.text("https://www.kleinanzeigen.de/s-bestandsliste.html?userId=40300011")
         self.assertIn("40300011", self.bot.state["watch"])
         self.text(kb.M_MONITOR)
-        self.press("Интервал")
+        self.press("⏱")
         self.press("30–60")
         self.assertEqual((self.bot.cfg["monitor_minutes_min"], self.bot.cfg["monitor_minutes_max"]), (30, 60))
         self.text(kb.M_MONITOR)
@@ -815,19 +815,19 @@ class TestNotes(UIBase):
         first = self.bot.check_watch(key)
         new = self.bot.check_watch(key)
         self.assertIn("📝 Петя, Audi A4", first[0])
-        self.assertIn("🆕 Новое объявление у", new[0])
+        self.assertTrue(new[0].startswith("🆕"))
         self.assertIn(">Willi</a>", kb.to_html(new[0]))
         self.assertNotIn("\nhttps://", kb.to_html(new[0]), "голых ссылок нет")
         self.assertIn("📝 Петя, Audi A4", new[0])
 
         # «о каждой проверке» — сообщение даже без новых, тоже с заметкой
         self.text(kb.M_MONITOR)
-        self.assertIn("📝 Петя, Audi A4", self.tg.sent[-1])
-        self.press("О каждой проверке")
+        self.assertIn("Willi — Петя, Audi A4", self.tg.sent[-1])
+        self.press("🔔")
         self.assertTrue(self.bot.cfg["monitor_every_check"])
         pages.append(page(["1", "2"]))
         quiet = self.bot.check_watch(key)
-        self.assertIn("новых объявлений нет", quiet[0])
+        self.assertIn("новых нет", quiet[0])
         self.assertIn(f"s-bestandsliste.html?userId={key}", quiet[0])      # ссылка на аккаунт
         self.assertIn("📝 Петя, Audi A4", quiet[0])
 
@@ -837,7 +837,7 @@ class TestNotes(UIBase):
         self.press("📝 Заметка")
         self.text("Вася — перекупщик")
         self.assertEqual(self.bot.state["watch"][key]["note"], "Вася — перекупщик")
-        self.assertIn("Заметка сохранена", self.tg.sent[-1])        # вернулись в карточку
+        self.assertIn("✅ Сохранено", self.tg.sent[-1])        # вернулись в карточку
         self.press("📝 Заметка")
         self.text("-")
         self.assertEqual(self.bot.state["watch"][key]["note"], "")
@@ -983,7 +983,7 @@ class TestMonitorAds(unittest.TestCase):
         self.check({"1001": "Dyson V11"})
         msg = self.check({"1001": "Nintendo Switch"})          # отредактировал: тот же ID, другое название
         self.assertEqual(len(msg), 1)
-        self.assertIn("✏️ Объявление заменено", msg[0])
+        self.assertIn("было: ", msg[0])
         self.assertIn("было: Dyson V11", msg[0])
         self.assertEqual(self.check({"1001": "Nintendo  switch"}), [], "регистр/пробелы — не замена")
 
@@ -998,11 +998,11 @@ class TestMonitorAds(unittest.TestCase):
         self.assertIn("📜 Новые (2)", str(self.tg.buttons))
         self.bot.handle_callback("1", "w:ads:5", 7)
         text = self.tg.sent[-1]
-        self.assertIn("новых объявлений: 2", text)
+        self.assertIn("новых 2", text)
         self.assertIn("📝 Петя", text)
-        self.assertIn("1. ", text)
+        self.assertLess(text.index("Nintendo"), text.index("Dyson"), "новые сверху")
         self.assertIn("Dyson V11", text)
-        self.assertIn("2. ", text)
+        self.assertNotIn("Altes", text)
         self.assertIn("Nintendo Switch", text)
         self.assertNotIn("Altes", text)
         self.bot.handle_callback("1", "w:ads:*", 7)            # список по всем аккаунтам
@@ -1011,21 +1011,21 @@ class TestMonitorAds(unittest.TestCase):
     def test_active_accounts_button(self):
         self.bot.state["watch"]["6"] = {"name": "Quiet", "note": "", "seen": ["9"], "next": 9e12, "fails": 0}
         self.bot.handle_callback("1", "w:active", 7)
-        self.assertIn("Активных пока нет", self.tg.sent[-1])
+        self.assertIn("Активных нет", self.tg.sent[-1])
         self.check({"1": "Altes"})                             # первая проверка — не активность
         self.bot.handle_callback("1", "w:active", 7)
-        self.assertIn("Активных пока нет", self.tg.sent[-1])
+        self.assertIn("Активных нет", self.tg.sent[-1])
         self.check({"1": "Altes", "2": "Dyson V11"})           # залил новое
         self.check({"1": "Altes", "2": "Nintendo Switch"})     # заменил
         self.bot.screen_monitor("1")
         self.assertIn("🔥 Активные (1)", str(self.tg.buttons))
         self.bot.handle_callback("1", "w:active", 7)
         text = self.tg.sent[-1]
-        self.assertIn("1 из 2", text)
+        self.assertIn("1/2", text)
         self.assertIn("Willi", text)
         self.assertIn("📝 Петя", text)
-        self.assertIn("🆕 1 · ✏️ 1", text)
-        self.assertIn("Nintendo Switch", text)
+        self.assertIn("🆕1 ✏️1", text)
+        self.assertIn("Willi", text)
         self.assertNotIn("Quiet", text)
         self.assertIn("w:card:5", str(self.tg.buttons))
 
@@ -1033,11 +1033,11 @@ class TestMonitorAds(unittest.TestCase):
         self.bot.add_watch(9, "Neu", note="Вася")
         self.bot.state["watch"]["9"]["added"] = time.mktime((2026, 11, 13, 14, 5, 0, 0, 0, -1))
         self.bot.handle_callback("1", "w:card:9", 7)
-        self.assertIn("Добавлен в мониторинг: 13.11.2026 14:05", self.tg.edits[-1])
+        self.assertIn("в мониторинге с 13.11.2026 14:05", self.tg.edits[-1])
         self.bot.handle_callback("1", "w:card:5", 7)           # добавлен до обновления — даты нет
-        self.assertIn("Добавлен в мониторинг: неизвестно", self.tg.edits[-1])
+        self.assertIn("дата неизвестна", self.tg.edits[-1])
         self.bot.screen_monitor("1")
-        self.assertIn("с 13.11", self.tg.sent[-1])
+        self.assertIn("Neu — Вася", self.tg.sent[-1])
 
     def test_export_all_ads_file(self):
         self.bot.state["watch"]["6"] = {"name": "Quiet", "note": "", "seen": ["9"], "next": 9e12, "fails": 0}
@@ -1048,7 +1048,7 @@ class TestMonitorAds(unittest.TestCase):
         self.bot.fetcher.get_views = lambda ad_id, stop=None: views.get(ad_id)
         self.bot.screen_monitor("1")
         self.assertIn("📥 Файлом (3)", str(self.tg.buttons))
-        self.assertIn("🔗 Ссылка на таблицу", str(self.tg.buttons))
+        self.assertIn("🔗 Таблица", str(self.tg.buttons))
         self.bot._send_report(["1"], auto=False)
         name, html, caption = self.tg.files[-1]
         self.assertTrue(name.endswith(".html"))
@@ -1092,7 +1092,7 @@ class TestMonitorAds(unittest.TestCase):
         self.assertEqual(self.bot.cfg["delta_hours"], 3)
         self.bot.handle_callback("1", "w:rep", 7)
         self.assertEqual(self.bot.cfg["delta_hours"], 6)
-        self.assertIn("Δ просмотров за 6 ч", str(self.tg.buttons))
+        self.assertIn("📊 Δ 6 ч", str(self.tg.buttons))
 
     def test_hourly_stats_are_silent(self):
         self.check({"1": "Altes"})
@@ -1188,7 +1188,7 @@ class TestAntiHolder(UIBase):
         self.text(kb.M_MONITOR)
         self.assertIn("🛡 Willi", self.tg.sent[-1])
         self.bot.handle_callback(self.CHAT, f"w:card:{key}", 7)
-        self.assertIn("🛡 AntiHolder: да", self.tg.edits[-1])
+        self.assertIn("🛡 AntiHolder — защищён", self.tg.edits[-1])
         self.assertIn("🛡 AntiHolder", self.bot.export_ads_html()[0])
         # «Очистить» убирает всех, кроме AntiHolder
         self.bot.handle_callback(self.CHAT, "w:clearask", 7)
@@ -1211,9 +1211,9 @@ class TestAntiHolder(UIBase):
     def test_mark_and_unmark_from_card(self):
         self.bot.state["watch"]["5"] = {"name": "Willi", "note": "Петя", "seen": [], "next": 9e12, "fails": 0}
         self.bot.handle_callback(self.CHAT, "w:card:5", 7)
-        self.press("Пометить AntiHolder")
+        self.press("🛡 AntiHolder")
         self.assertTrue(self.bot.state["watch"]["5"]["anti"])
-        self.assertIn("📝 Заметка: Петя", self.tg.edits[-1])
+        self.assertIn("📝 Петя", self.tg.edits[-1])
         self.press("Снять AntiHolder")
         self.assertTrue(self.bot.state["watch"]["5"]["anti"], "снятие — только после подтверждения")
         self.press("Да, снять")
@@ -1273,6 +1273,38 @@ class TestDuplicates(UIBase):
         self.assertIn("дата регистрации у него не записана", self.tg.sent[-1])
 
 
+class TestEveryMonitorButtonResponds(UIBase):
+    """Каждая кнопка мониторинга и карточки аккаунта что-то отвечает и не роняет бота."""
+
+    def test_every_button(self):
+        self.bot.state["watch"]["5"] = {"name": "Willi", "note": "Петя", "seen": ["1"], "next": 9e12, "fails": 0,
+                                        "added": time.time(), "anti": True,
+                                        "ads": {"1": {"title": "Lampe", "url": "u/1", "price": "5 €", "first": 1}},
+                                        "new_ads": [{"id": "1", "title": "Lampe", "url": "u/1", "at": 1}]}
+        self.bot.state["watch"]["6"] = {"name": "Anna", "note": "", "seen": [], "next": 9e12, "fails": 0}
+        self.bot.fetcher.get_views = lambda ad_id, stop=None: 7
+        screens = [lambda: self.text(kb.M_MONITOR), lambda: self.bot.handle_callback(self.CHAT, "w:card:5", 7),
+                   lambda: self.bot.handle_callback(self.CHAT, "w:card:6", 7)]
+        for open_screen in screens:
+            open_screen()
+            for data in [b["callback_data"] for row in self.tg.buttons for b in row if b["callback_data"] != "noop"]:
+                open_screen()
+                before = len(self.tg.sent) + len(self.tg.edits)
+                self.bot.handle_callback(self.CHAT, data, 7)        # не должно падать
+                for _ in range(200):                               # «Файлом» отвечает сразу, файл — следом
+                    if len(self.tg.sent) + len(self.tg.edits) > before:
+                        break
+                    time.sleep(0.01)
+                self.assertGreater(len(self.tg.sent) + len(self.tg.edits), before, f"кнопка {data} молчит")
+        for _ in range(300):
+            if self.tg.files:
+                break
+            time.sleep(0.01)
+        self.assertTrue(self.tg.files, "«📥 Файлом» прислал файл")
+        self.assertIn("5", self.bot.state["watch"], "AntiHolder пережил все кнопки")
+
+
+
 class TestMonitorScreen(unittest.TestCase):
     def test_many_accounts_paged_and_check_all_on_top(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1282,10 +1314,10 @@ class TestMonitorScreen(unittest.TestCase):
                 bot.state["watch"][str(40000000 + i)] = {"name": f"N{i}", "note": "", "seen": [], "next": 9e12,
                                                          "fails": 0}
             bot.screen_monitor("1")
-            self.assertIn("Проверить всех (40)", tg.buttons[0][-1]["text"], "кнопка — в первом ряду")
+            self.assertIn("Проверить всех", tg.buttons[0][-1]["text"], "кнопка — в первом ряду")
             self.assertLessEqual(sum(len(r) for r in tg.buttons), 100, "лимит Telegram — 100 кнопок")
             self.assertLess(len(tg.sent[-1]), 4000)
-            self.assertIn("Страница 1 из 3", tg.sent[-1], "40 аккаунтов — 3 страницы по 15")
+            self.assertIn("стр. 1/3", tg.sent[-1], "40 аккаунтов — 3 страницы по 15")
             bot.handle_callback("1", "w:pg:2", 7)
             self.assertIn("N39", tg.edits[-1])
             self.assertNotIn("N0 ", tg.edits[-1])
